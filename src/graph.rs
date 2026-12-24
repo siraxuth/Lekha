@@ -550,14 +550,38 @@ impl Graph {
             }
         }
         let eqs: Vec<_> = self.curves.iter().map(|c| (parse(&c.src).ok(), c.color)).collect();
+        let paths: Vec<Vec<Vec<[f32; 2]>>> = eqs.iter().map(|(e, _)| e.iter().flat_map(|e| self.trace(e)).collect()).collect();
+        // The equations go where the curves are least in the way, a corner if possible.
+        let named = eqs.iter().filter(|e| e.0.is_some()).count() as f32;
+        let wide = self.curves.iter().map(|c| pretty(&c.src).chars().count()).max().unwrap_or(0) as f32 * 5.3 * unit + 26.0 * unit;
+        let tall = named * 17.0 * unit + 6.0 * unit;
+        let used = |(x, y): (f32, f32)| {
+            let near = |a: &[f32; 2], b: &[f32; 2]| (0..=8).any(|k| {
+                let f = k as f32 / 8.0;
+                let (px, py) = (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f);
+                px > x && px < x + wide && py > y && py < y + tall
+            });
+            let over = paths.iter().flatten().flat_map(|v| v.windows(2)).filter(|w| near(&w[0], &w[1])).map(|w| (w[0][0] - w[1][0]).hypot(w[0][1] - w[1][1])).sum::<f32>();
+            // Crossing an axis is not as bad as crossing a curve.
+            over + if x < o[0] && x + wide > o[0] - 14.0 * unit { 12.0 } else { 0.0 } + if y < o[1] + 14.0 * unit && y + tall > o[1] - 4.0 * unit { 12.0 } else { 0.0 }
+        };
+        let (left, right, top, low) = (l + 6.0 * unit, r - wide, t + 4.0 * unit, b - tall);
+        let mut corner = (left, top);
+        for c in [0.0, 1.0, 0.25, 0.75, 0.5].into_iter().flat_map(|f| [left, right].map(|x| (x, top + (low - top) * f))) {
+            if used(c) + 1.0 < used(corner) {
+                corner = c;
+            }
+        }
         let mut named = 0;
-        for ((e, color), c) in eqs.iter().zip(&self.curves) {
-            let Some(e) = e else { continue };
-            for v in self.trace(e) {
-                out.push(self.line(&v, *color, 2.1 * unit));
+        for (((e, color), c), path) in eqs.iter().zip(&self.curves).zip(&paths) {
+            if e.is_none() {
+                continue;
+            }
+            for v in path {
+                out.push(self.line(v, *color, 2.1 * unit));
             }
             if self.names {
-                let y = t + 6.0 * unit + named as f32 * 17.0 * unit;
+                let (l, y) = (corner.0 - 6.0 * unit, corner.1 + 2.0 * unit + named as f32 * 17.0 * unit);
                 out.push(self.line(&[[l + 6.0 * unit, y + 9.0 * unit], [l + 20.0 * unit, y + 9.0 * unit]], *color, 2.4 * unit));
                 out.push(self.text(pretty(&c.src), [l + 25.0 * unit, y], 12.0 * unit, *color, 0));
                 named += 1;

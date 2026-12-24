@@ -858,7 +858,12 @@ impl Tab {
             && matches!(s.tool, Tool::Hand | Tool::Lasso)
             && let Some((page, at)) = self.hover
         {
-            self.start_text_if_hit(page, at, s);
+            if let Some(id) = self.nb.pages[page].items().iter().rev().find(|i| matches!(i.kind, Kind::Graph(_)) && i.bbox().contains(at.0, at.1)).map(|i| i.id) {
+                self.select(page, [id].into());
+                s.asks.push(Ask::Plot);
+            } else {
+                self.start_text_if_hit(page, at, s);
+            }
         }
         resp.context_menu(|ui| self.context_menu(ui, s));
     }

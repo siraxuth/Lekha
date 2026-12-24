@@ -44,6 +44,11 @@ impl Tune {
     pub fn teach(ink: Vec<Arc<Item>>, text: String) -> Self {
         Self { set: hand::sets().len(), ink, text: Some(text), given: true, ..Self::default() }
     }
+    /// Ink as if it had just been written on the pad.
+    pub fn write(&mut self, ink: Vec<Arc<Item>>) {
+        self.wipe();
+        (self.ink, self.up) = (ink, Some(Instant::now()));
+    }
     fn stroke(pts: Vec<Pt>) -> Arc<Item> {
         Item::new(Kind::Stroke(Stroke { brush: Brush::Ball, color: [0, 0, 0, 255], width: LETTER * 0.1, fill: None, dashed: false, pts, at: 0 }))
     }

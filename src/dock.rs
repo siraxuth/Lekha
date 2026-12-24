@@ -71,7 +71,7 @@ impl App {
             return [0.0; 4];
         }
         let c = &self.s.cfg;
-        let bar = self.dock.rect.map_or(56.0, |r| if self.upright() { r.width() } else { r.height() }) + 14.0;
+        let bar = self.dock.rect.map_or(56.0, |r| r.width().min(r.height())) + 14.0;
         let more = if !c.dock_options { 0.0 } else if self.upright() { SIDE + 18.0 } else { 54.0 };
         let mut v = [0.0; 4];
         v[match c.dock {

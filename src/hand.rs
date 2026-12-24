@@ -344,7 +344,10 @@ impl Hand {
                 }
                 for (k, g) in l.groups[i].iter().enumerate() {
                     let Some(g) = g else { continue };
-                    let d = *memo.entry((i, k, t[j])).or_insert_with(|| self.like(&g.look, t[j], scale).map_or(UNSEEN, cost) * weight(k + 1));
+                    let d = *memo.entry((i, k, t[j])).or_insert_with(|| {
+                        let odd = if misplaced(words::letter(t[j]), &l.strokes[i..=i + k]) { UNSEEN } else { 0.0 };
+                        self.like(&g.look, t[j], scale).map_or(UNSEEN + odd, cost) * weight(k + 1)
+                    });
                     if c + d < best[i + k + 1][j + 1].0 {
                         best[i + k + 1][j + 1] = (c + d, k + 1);
                     }
@@ -388,7 +391,7 @@ impl Hand {
         let Some((l, scale, (fit, took))) = all.filter_map(|(l, s)| Some((l, s, self.lay(l, &t, s)?))).min_by(|a, b| a.2.0.total_cmp(&b.2.0)) else { return 0 };
         // One letter per stroke needs no knowledge; otherwise most must be recognised already.
         let t: Vec<u8> = t.into_iter().filter(|b| *b != b' ').collect();
-        if t.len() != l.strokes.len() && fit > UNSEEN {
+        if t.len() != l.strokes.len() && fit > UNSEEN * 0.6 {
             return 0;
         }
         let mut n = 0;
@@ -396,7 +399,7 @@ impl Hand {
             let c = words::letter(*b);
             let known = l.groups[i][k - 1].as_ref().and_then(|g| self.like(&g.look, *b, scale));
             // Something that looks nothing like the letter is probably a wrong cut.
-            if known.is_none_or(|d| (0.03..0.16).contains(&d)) {
+            if known.is_none_or(|d| (0.03..0.16).contains(&d)) && !misplaced(c, &l.strokes[i..i + k]) {
                 self.add(c, l.strokes[i..i + k].iter().map(|s| s.0.iter().map(|p| [p[0] * scale, p[1] * scale]).collect()).collect());
                 n += 1;
             }
@@ -552,6 +555,19 @@ pub fn sets() -> [(&'static str, &'static str, Vec<char>); 5] {
 }
 
 /// A mark that needs a letter to sit on.
+/// Ink that can not be this letter because of where it is: a consonant up among the tone marks,
+/// or a mark down on the line.
+fn misplaced(c: char, strokes: &[(Path2, [f32; 4])]) -> bool {
+    let y = || strokes.iter().flat_map(|s| &s.0).map(|p| p[1]);
+    let (top, bottom) = (y().fold(f32::MAX, f32::min), y().fold(f32::MIN, f32::max));
+    match c {
+        '\u{0E38}'..='\u{0E3A}' => bottom < 0.0,
+        c if is_mark(c) => bottom > -0.5,
+        c if c.is_alphanumeric() => bottom < -0.75 || top > 0.1,
+        _ => false,
+    }
+}
+
 pub fn is_mark(c: char) -> bool {
     matches!(c, '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}')
 }
@@ -607,6 +623,23 @@ pub mod tests {
     /// What was shown in passing, by correcting whole words, helps as well, and survives saving.
     #[test]
     fn learns_from_corrections() {
+        // Nothing is known yet and some letters take two strokes: better to learn none than wrong ones.
+        let read = |s: &str| {
+            let ink = sample::pen(s, "Sriracha", 10.0, 0.0, 30.0);
+            let l = assist::letter(&ink);
+            let b = assist::baseline(&ink, l).unwrap();
+            (ink, l, b.y((b.x0 + b.x1) / 2.0))
+        };
+        let (ink, l, b) = read("วันนี้ไปโรงเรียน");
+        assert_eq!(Hand::default().learn(&ink, l, b, "วันนี้ไปโรงเรียน"), 0);
+        // With the letters shown one by one, the same line reads well and teaches more.
+        let mut h = trained("Sriracha", 1.0);
+        let n = h.learn(&ink, l, b, "วันนี้ไปโรงเรียน");
+        println!("learned {n}");
+        for s in ["วันนี้", "วันนี้ไปโรงเรียน"] {
+            let (ink, l, b) = read(s);
+            assert_eq!(h.read(&Lines::new(&ink, l, b), |_| true).map(|r| r.text).as_deref(), Some(s));
+        }
         let mut h = Hand::default();
         for (n, s) in ["มานา", "ตากลม", "กาดำ"].iter().enumerate() {
             let ink = person(s, "Mali", 40 + n as u32, 1.0);

@@ -14,13 +14,14 @@ pub struct Script {
     /// Raw events to deliver, one group per frame.
     input: VecDeque<Vec<Event>>,
     pen: VecDeque<Vec<PenEvent>>,
+    held: Vec<Pos2>,
     frames: Vec<f32>,
 }
 
 impl Script {
     pub fn from_env() -> Option<Self> {
         let s = std::fs::read_to_string(std::env::var_os("LEKHA_SCRIPT")?).ok()?;
-        Some(Self { lines: s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect(), wait: 5, input: VecDeque::new(), pen: VecDeque::new(), frames: vec![] })
+        Some(Self { lines: s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect(), wait: 5, input: VecDeque::new(), pen: VecDeque::new(), held: vec![], frames: vec![] })
     }
 
     pub fn feed(&mut self, raw: &mut RawInput, hub: &PenHub) {
@@ -112,6 +113,17 @@ impl Script {
                 }
                 self.pen.push_back(vec![s(n, false), PenEvent::Leave]);
             }
+            // the pen goes down along a path and stays; penup lifts it
+            "penhold" | "penup" => {
+                let v = if c == "penup" { self.held.drain(..).collect() } else { path(&nums) };
+                let s = |p: Pos2, down| PenEvent::Sample(PenSample { pos: [p.x, p.y], pressure: 0.5, tilt: [0.0; 2], down, eraser: false, buttons: 0, time_ms: 0 });
+                if c == "penup" {
+                    v.last().iter().for_each(|p| self.pen.push_back(vec![s(**p, false), PenEvent::Leave]));
+                } else {
+                    v.iter().for_each(|p| self.pen.push_back(vec![s(*p, true)]));
+                    self.held = v;
+                }
+            }
             // two strokes with lift and touch-down inside one frame, then a whole dash in one frame
             "burst" => {
                 let s = |x: f32, y: f32, down| PenEvent::Sample(PenSample { pos: [x, y], pressure: 0.5, tilt: [0.0; 2], down, eraser: false, buttons: 0, time_ms: 0 });
@@ -201,7 +213,9 @@ impl Script {
                 let (a, text) = rest.split_once('|').unwrap_or((rest, ""));
                 let font = a.splitn(4, ' ').nth(3).unwrap_or("Mali");
                 let v = crate::hwr::sample::pen(text, font, nums[0], nums[1], nums[2]);
-                if let Some(t) = app.open.and_then(|i| app.tabs.get_mut(i)) {
+                if let Some(u) = &mut app.tune {
+                    u.write(v);
+                } else if let Some(t) = app.open.and_then(|i| app.tabs.get_mut(i)) {
                     v.into_iter().for_each(|i| t.write_as_pen(i, &app.s));
                 }
             }

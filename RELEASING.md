@@ -12,3 +12,13 @@ The updater accepts a release only if the signature is valid, the signed version
 
 `install.sh` and `install.ps1` take the newest release, so keep the file names in the workflow as they are. Every
 build installs and removes its own result with them before it is kept.
+
+## Measuring the reader
+
+After changing recognition, compare against the last numbers with simulated pens (three hands, about a minute each):
+
+```sh
+ONLY=calibrated cargo test -- --ignored --nocapture measure_
+```
+
+`ONLY=words` leaves out personal letters, `ONLY="before 0.3"` the word lists as well.

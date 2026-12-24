@@ -8,6 +8,15 @@
 | KaTeX fonts | SIL Open Font License 1.1 (`assets/katex/OFL.txt`) |
 | Lucide icons, reduced to the icons used | ISC, some MIT (`assets/fonts/LICENSE-lucide.txt`) |
 
+## Word lists (inside the program)
+
+| List | Licence |
+|---|---|
+| Thai words and word counts from [PyThaiNLP](https://github.com/PyThaiNLP/pythainlp) (`words_th`, `tnc_freq`) | CC0 1.0 |
+| English words from the en_US Hunspell dictionary, derived from [SCOWL](http://wordlist.aspell.net) | SCOWL and others (`assets/words/LICENSE-scowl.txt`) |
+
+`tools/words.py` turns them into `assets/words/*.gz`.
+
 ## Handwriting models (downloaded only when you ask for them)
 
 | Model | Used for | Licence |
