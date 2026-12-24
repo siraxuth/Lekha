@@ -101,7 +101,7 @@ pub fn clean(pts: &[Pt], letter: f32) -> Option<Vec<P>> {
     if diag < (1.7 * letter).max(8.0) {
         return None;
     }
-    if let Some(l) = line(&raw, diag) {
+    if let Some(l) = line(&raw, diag).or_else(|| radical(&raw, letter)) {
         return Some(l);
     }
     let v = without_hooks(pts);
@@ -143,6 +143,81 @@ fn line(v: &[P], diag: f32) -> Option<Vec<P>> {
     (len < 5.0 * diag && miss(v, &ends).1 < 0.025 * diag + 0.5).then_some(ends)
 }
 
+/// The largest distance of a run of ink from the straight line between its ends.
+fn bow(v: &[P]) -> f32 {
+    miss(v, &[v[0], v[v.len() - 1]]).1
+}
+
+/// A tick: down, then steeply up. Returns start, bottom and top.
+pub fn tick(v: &[P]) -> Option<[P; 3]> {
+    let n = v.len() - 1;
+    let low = (0..=n).max_by(|a, b| v[*a].1.total_cmp(&v[*b].1))?;
+    if low == 0 || low == n {
+        return None;
+    }
+    // Some begin with a little stroke upwards; the hook starts at its top.
+    let top = (0..low).min_by(|a, b| v[*a].1.total_cmp(&v[*b].1))?;
+    let (a, b, c) = (v[top], v[low], v[n]);
+    let (down, up) = (b.1 - a.1, b.1 - c.1);
+    let ok = up > 5.0
+        && (0.12 * up..1.15 * up).contains(&down)
+        && b.0 - a.0 > -0.15 * up
+        && (-0.25 * up..0.9 * up).contains(&(c.0 - b.0))
+        && dist(v[0], a) < 0.45 * up
+        && bow(&v[low..]) < 0.2 * up + 0.5
+        && bow(&v[top..=low]) < 0.25 * dist(a, b) + 0.6;
+    ok.then_some([a, b, c])
+}
+
+/// A tick and the bar over what is under the root, as one figure with a level bar.
+pub fn root(t: [P; 3], bar: &[P]) -> Option<Vec<P>> {
+    let [a, b, _] = t;
+    let (p, q) = (bar[0], bar[bar.len() - 1]);
+    let (long, up) = (q.0 - p.0, b.1 - p.1);
+    if long < 0.9 * up || (q.1 - p.1).abs() > 0.3 * long || bow(bar) > 0.13 * long + 0.8 {
+        return None;
+    }
+    let mut ys: Vec<f32> = bar.iter().map(|p| p.1).collect();
+    ys.sort_by(f32::total_cmp);
+    let y = ys[ys.len() / 2];
+    let far = bar.iter().map(|p| p.0).fold(f32::MIN, f32::max);
+    // The rising side leans to the right, or stands upright.
+    let x = p.0.max(b.0);
+    Some(vec![a, b, (x, y), (far, y)])
+}
+
+/// A square root sign in one stroke: short down, long up, and a bar to the right.
+fn radical(v: &[P], letter: f32) -> Option<Vec<P>> {
+    let n = v.len() - 1;
+    let b = box_of(v);
+    if b.w() < 1.4 * letter || b.h() < 0.6 * letter {
+        return None;
+    }
+    // The bottom is early on, and the corner is what lies farthest from the way to the end.
+    let low = (1..n * 3 / 4).max_by(|a, b| v[*a].1.total_cmp(&v[*b].1))?;
+    let (p, q) = (v[low], v[n]);
+    let d = sub(q, p);
+    let turn = (low + 1..n).min_by(|i, j| {
+        let k = |i: usize| { let e = sub(v[i], p); d.0 * e.1 - d.1 * e.0 };
+        k(*i).total_cmp(&k(*j))
+    })?;
+    root(tick(&v[..=turn])?, &v[turn..])
+}
+
+/// The same run of straight sides as a pen would have left it, for ink that is still to be read.
+pub fn inked(v: &[P]) -> Vec<P> {
+    let mut o = vec![v[0]];
+    for w in v.windows(2) {
+        let n = (dist(w[0], w[1]) / 1.5).ceil().max(1.0) as usize;
+        o.extend((1..=n).map(|i| add(w[0], sub(w[1], w[0]), i as f32 / n as f32)));
+    }
+    o
+}
+
+pub fn spaced(pts: &[Pt]) -> Vec<P> {
+    even(pts, 80)
+}
+
 /// Straight sides that meet in real corners: angles, zigzags, a radical sign. Curves have none.
 fn corners(v: &[P], diag: f32) -> Option<Vec<P>> {
     let as_pts: Vec<Pt> = v.iter().map(|p| Pt { x: p.0, y: p.1, p: 0.5, t: 0 }).collect();
@@ -152,8 +227,10 @@ fn corners(v: &[P], diag: f32) -> Option<Vec<P>> {
     }
     let (mean, max) = miss(v, &c);
     // A wave comes near its zigzag, but not as near as sides drawn straight.
-    let side = c.windows(2).map(|w| dist(w[0], w[1])).fold(f32::MAX, f32::min);
-    (mean < 0.022 * diag && max < 0.06 * diag && mean < 0.02 * side + 0.6 && sharp(v, &c, false)).then(|| {
+    // Each side is judged by its own length: a long one may waver more than a short one.
+    let at: Vec<usize> = c.iter().map(|q| (0..v.len()).min_by(|a, b| dist(v[*a], *q).total_cmp(&dist(v[*b], *q))).unwrap_or(0)).collect();
+    let straight = at.windows(2).all(|w| w[0] < w[1] && miss(&v[w[0]..=w[1]], &[v[w[0]], v[w[1]]]).0 < 0.02 * dist(v[w[0]], v[w[1]]) + 0.7);
+    (mean < 0.022 * diag && max < 0.06 * diag && straight && sharp(v, &c, false)).then(|| {
         let mut c = c;
         settle(&mut c);
         c
@@ -896,6 +973,24 @@ mod tests {
             let w = clean(&draw(&curve_of(|t| (t * 260.0, 35.0 * (t * 12.0).sin())), amp), 16.0);
             assert!(w.is_none(), "{amp} {w:?}");
         }
+    }
+
+    #[test]
+    fn root_signs_become_straight() {
+        // Two that were really written, on lines 24 points apart.
+        let k = |v: &[P]| -> Vec<P> { v.iter().map(|p| (p.0 / 1.7, p.1 / 1.7)).collect() };
+        let one = k(&[(43.0, 127.0), (50.0, 139.0), (56.0, 154.0), (55.0, 130.0), (55.0, 111.0), (78.0, 109.0), (100.0, 104.0), (125.0, 107.0), (150.0, 111.0), (178.0, 115.0), (187.0, 112.0)]);
+        let two = k(&[(310.0, 94.0), (314.0, 94.0), (327.0, 114.0), (333.0, 98.0), (338.0, 74.0), (360.0, 75.0), (385.0, 78.0), (420.0, 79.0), (433.0, 79.0), (441.0, 77.0)]);
+        for (v, w) in [(&one, 82.0), (&two, 70.0)] {
+            for amp in [0.0, 0.7] {
+                let r = clean(&draw(v, amp), 14.4).unwrap();
+                assert!(r.len() == 4 && r[2].1 == r[3].1 && r[2].0 >= r[1].0 && r[3].0 - r[2].0 > w - 10.0, "{amp} {r:?}");
+            }
+        }
+        // The tick and the bar as two strokes.
+        let t = tick(&spaced(&draw(&one[..5], 0.4))).unwrap();
+        assert_eq!(root(t, &spaced(&draw(&one[4..], 0.4))).map(|r| r.len()), Some(4));
+        assert!(tick(&spaced(&draw(&[(0.0, 0.0), (10.0, 24.0)], 0.4))).is_none());
     }
 
     #[test]

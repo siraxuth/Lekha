@@ -1402,22 +1402,38 @@ impl Tab {
             }
         }
         let iid = it.id;
-        let figure = if inks { self.at_once(page, st, s) } else { None };
+        let (figure, read) = if inks { self.at_once(page, st, s) } else { None }.map_or((None, false), |f| (Some(f.0), f.1));
+        // The bar of a root sign whose tick was drawn just before.
+        let hook = figure.as_ref().filter(|v| v.len() == 2).and_then(|_| self.ticked(page, st));
+        let (figure, hook) = match hook {
+            Some((i, v)) => (Some(v), Some(i)),
+            None => (figure, None),
+        };
         self.add(page, vec![it.clone()]);
         if let Some(v) = figure {
             // Two steps, so that undoing brings back the ink as it was drawn.
             let mut c = (*it).clone();
             if let Kind::Stroke(st) = &mut c.kind {
-                c.ink = vec![st.clone()];
-                apply_shape(st, &v);
+                if read {
+                    // Only straightened: it is part of a formula that is yet to be read.
+                    st.pts = geometry::inked(&v).into_iter().map(|p| Pt { x: p.0, y: p.1, p: 0.5, t: 0 }).collect();
+                } else {
+                    c.ink = hook.iter().filter_map(|h| if let Kind::Stroke(s) = &h.kind { Some(s.clone()) } else { None }).chain([st.clone()]).collect();
+                    apply_shape(st, &v);
+                }
             }
             let c = Arc::new(c);
-            let all = self.nb.pages[page].items().iter().map(|i| if i.id == iid { c.clone() } else { i.clone() }).collect();
+            let gone = hook.map(|h| h.id);
+            let all = self.nb.pages[page].items().iter().filter(|i| Some(i.id) != gone).map(|i| if i.id == iid { c.clone() } else { i.clone() }).collect();
             self.put(page, all);
+            self.pending.retain(|p| Some(p.1) != gone);
+            self.fresh.retain(|f| Some(f.2.id) != gone);
             let rev = self.nb.pages[page].rev;
             self.fresh.retain(|f| f.2.id != iid);
             self.fresh.push((id, rev, c));
-            return;
+            if !read {
+                return;
+            }
         }
         if inks {
             self.pending.push((id, iid));
@@ -1427,8 +1443,23 @@ impl Tab {
         }
     }
 
-    /// The figure this stroke becomes the moment the pen is lifted, if it is clearly one.
-    fn at_once(&self, page: usize, st: &Stroke, s: &Shared) -> Option<Vec<P>> {
+    /// The tick this bar completes to a root sign, and the whole sign.
+    fn ticked(&self, page: usize, st: &Stroke) -> Option<(Arc<Item>, Vec<P>)> {
+        let bar = geometry::spaced(&st.pts);
+        self.nb.pages[page].items().iter().rev().take(3).find_map(|i| {
+            let Kind::Stroke(o) = &i.kind else { return None };
+            if matches!(o.brush, Brush::Shape | Brush::Highlighter) || o.pts.len() < 4 {
+                return None;
+            }
+            let t = geometry::tick(&geometry::spaced(&o.pts))?;
+            let up = t[1].1 - t[2].1;
+            (geometry::dist(t[2], bar[0]) < 0.4 * up).then(|| geometry::root(t, &bar))?.map(|v| (i.clone(), v))
+        })
+    }
+
+    /// The figure this stroke becomes the moment the pen is lifted, if it is clearly one, and
+    /// whether it has to stay ink because it belongs to a formula.
+    fn at_once(&self, page: usize, st: &Stroke, s: &Shared) -> Option<(Vec<P>, bool)> {
         let c = &s.cfg;
         let tidy = c.help() == Help::Everything && c.conv_figures;
         if !c.geometry && !tidy {
@@ -1444,14 +1475,18 @@ impl Tab {
         let h = if near.len() > 1 { assist::letter(&near).clamp(8.0, 28.0) } else { self.rule(page, b.y1).map_or(15.0, |r| 0.6 * r.1) };
         let mut v = geometry::clean(&st.pts, h)?;
         if !c.geometry {
-            // The bar of a fraction must wait until the formula is read, and round letters may be large.
+            // Fraction bars and root signs are straightened, but must wait until the formula is read.
             let ring = v.len() > 3 && geometry::dist(v[0], v[v.len() - 1]) < 0.05;
-            if (c.conv_math && !ring) || b.w().hypot(b.h()) < (2.6 * h).max(48.0) {
+            if c.conv_math && !ring {
+                return (v.len() < 9).then_some((v, true));
+            }
+            // Round letters may be large.
+            if b.w().hypot(b.h()) < (2.6 * h).max(48.0) {
                 return None;
             }
         }
         self.attract(page, &mut v, (0.9 * h).max(11.0 / self.zoom.max(0.5)));
-        Some(v)
+        Some((v, false))
     }
 
     /// Let the ends of a line find the figures already there.
