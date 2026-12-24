@@ -183,6 +183,8 @@ commands! {
     Image "image" "รูปภาพ" "Image" "I",
     Elements "elements" "สติกเกอร์" "Elements" "K",
     Tape "tape" "เทปปิดคำตอบ" "Study tape" "B",
+    Graph "graph" "กราฟสมการ" "Graph of an equation" "G",
+    Ruler "ruler" "ไม้บรรทัด" "Ruler" "R",
     Laser "laser" "เลเซอร์" "Laser pointer" "L",
     Hand "hand" "เลื่อนหน้า / อ่านอย่างเดียว" "Pan / read only" "M",
     Undo "undo" "เลิกทำ" "Undo" "Ctrl+Z",
@@ -193,6 +195,7 @@ commands! {
     Delete "delete" "ลบที่เลือก" "Delete selection" "Delete",
     Convert "convert" "แปลงลายมือเป็นข้อความ" "Handwriting to text" "Ctrl+Shift+C",
     Math "math" "แปลงลายมือเป็นสมการ" "Handwriting to math" "Ctrl+Shift+M",
+    Tune "tune" "ปรับจูนตามลายมือของฉัน" "Learn my handwriting" "Ctrl+Shift+H",
     NewNote "new" "สมุดใหม่" "New notebook" "Ctrl+N",
     Library "library" "คลังเอกสาร / แท็บใหม่" "Library / new tab" "Ctrl+T",
     CloseTab "close-tab" "ปิดแท็บ" "Close tab" "Ctrl+W",
@@ -261,6 +264,7 @@ pub enum Msg {
     Exported(Result<PathBuf, String>),
     Read { ticket: u64, res: Result<String, String> },
     /// Lines read in the background, ready to replace their ink.
+    Tuned { ticket: u64, text: String },
     Neat { nb: Id, page: Id, lines: Vec<crate::canvas::Outcome> },
     Indexed { nb: Id, page: Id, text: String },
     Saved { path: PathBuf, failed: Option<(String, Vec<Id>)> },
@@ -337,6 +341,9 @@ pub struct App {
     pub player: Option<Player>,
     pub convert: Option<Convert>,
     pub want_model: Option<What>,
+    pub dock: crate::dock::DockState,
+    pub plot: Option<crate::plot::Plot>,
+    pub tune: Option<crate::tune::Tune>,
     pub model_dl: Option<(What, Arc<AtomicU64>)>,
     pub settings: bool,
     pub settings_tab: u8,
@@ -362,7 +369,7 @@ pub struct App {
     warmed: bool,
     frame_ms: Option<f32>,
     /// When a model last ran; it is dropped from memory after a minute of rest.
-    model_used: Option<Instant>,
+    pub model_used: Option<Instant>,
     ticket: u64,
     quitting: bool,
     pub models: [bool; 2],
@@ -535,13 +542,20 @@ impl App {
             rx,
             saver: Some(stx),
             saver_thread,
-            rec: Recognizer::new(models),
+            rec: {
+                let r = Recognizer::new(models);
+                r.set_hand(crate::hand::Hand::load(&sys::hand_file()));
+                r
+            },
             panel: None,
             present: false,
             recorder: None,
             player: None,
             convert: None,
             want_model: None,
+            dock: Default::default(),
+            plot: None,
+            tune: None,
             model_dl: None,
             settings: false,
             settings_tab: 0,
@@ -1146,6 +1160,7 @@ impl App {
                     self.model_used = Some(Instant::now());
                 }
             }
+            Msg::Tuned { ticket, text } => self.tuned(ticket, text),
             Msg::Neat { nb, page, lines } => {
                 self.neat_busy = false;
                 self.model_used = Some(Instant::now());
@@ -1233,6 +1248,7 @@ impl App {
             Cmd::NewNote => self.new_dlg = Some(NewDlg::default()),
             Cmd::Library => self.switch(None),
             Cmd::Settings => self.settings = !self.settings,
+            Cmd::Tune => self.tune = Some(crate::tune::Tune::default()),
             Cmd::Dark => {
                 self.s.cfg.look = if look::theme(ctx).dark { sys::Look::Light } else { sys::Look::Dark };
                 self.s.cfg_dirty = true;
@@ -1299,6 +1315,8 @@ impl App {
                 t.paste(&v, None);
             }
             Cmd::Delete => t.delete_selection(),
+            Cmd::Ruler => t.toggle_ruler(),
+            Cmd::Graph => self.start_plot(),
             Cmd::Convert => self.start_convert(ctx, What::Text),
             Cmd::Math => self.start_convert(ctx, What::Math),
             Cmd::CloseTab => self.close_tab(self.open.unwrap_or(0)),
@@ -1805,6 +1823,10 @@ impl eframe::App for App {
                 None => self.import(&ctx, dropped, Dest::Folder(self.lib.dir.clone())),
             }
         }
+        if let Some(u) = &mut self.tune {
+            // The pad has the pen while it is open.
+            u.samples.append(&mut self.s.samples);
+        }
         self.s.night = self.s.cfg.night_paper && look::theme(&ctx).dark;
         self.shortcuts(&ctx);
         self.playback(&ctx);
@@ -1818,11 +1840,15 @@ impl eframe::App for App {
         }
         self.dialogs(&ctx);
         self.convert_ui(&ctx);
+        self.plot_ui(&ctx);
+        self.tune_ui(&ctx);
         self.model_ui(&ctx);
         self.toasts(&ctx);
         for a in std::mem::take(&mut self.s.asks) {
             match a {
                 Ask::Convert(w) => self.start_convert(&ctx, w),
+                Ask::Plot => self.start_plot(),
+                Ask::Teach(ink, text) => self.tune = Some(crate::tune::Tune::teach(ink, text)),
                 Ask::SaveElement(v) => self.save_element(v),
                 Ask::ExportSelection(v) => self.pick_export(&ctx, Job::Selection(v)),
             }

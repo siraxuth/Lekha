@@ -565,6 +565,8 @@ pub fn item(s: &mut dyn Sink, it: &Item, scale: f32, dark: bool) {
                 fill: None,
             }),
         },
+        // Made of strokes and texts, which turn dark by themselves.
+        Kind::Graph(g) => g.items().iter().for_each(|i| item(s, i, scale, dark)),
         Kind::Picture(p) => s.picture(p),
         Kind::Tape(t) => {
             let mut c = t.color;

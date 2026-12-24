@@ -2,7 +2,6 @@
 //! compares ink with them, letter by letter, along words that exist.
 
 use crate::{
-    assist,
     ink,
     model::{Item, Kind},
     words::{self, Dict, Prefix, WORDS},
@@ -560,7 +559,7 @@ pub fn is_mark(c: char) -> bool {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::hwr::sample;
+    use crate::{assist, hwr::sample};
 
     /// Someone with a hand of their own: slanted, uneven, and never twice the same.
     pub fn person(s: &str, font: &str, seed: u32, amount: f32) -> Vec<Arc<Item>> {

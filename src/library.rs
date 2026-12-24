@@ -219,7 +219,7 @@ impl App {
                 if on || resp.hovered() || resp.has_focus() {
                     ui.painter().rect_filled(r, 9.0, if on { t.soft } else { t.accent.gamma_multiply(0.08) });
                 }
-                let fam = FontFamily::Name(if on { "fill" } else { "line" }.into());
+                let fam = FontFamily::Name("line".into());
                 let c = if on { t.accent } else { t.ink };
                 ui.painter().text(r.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, g, FontId::new(19.0, fam), c);
                 ui.painter().text(r.left_center() + vec2(42.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(14.5), t.ink);
@@ -376,7 +376,7 @@ impl App {
                             look::cover(&p, art, e.cover, tex);
                         }
                         if e.favorite {
-                            p.text(art.right_top() + vec2(-6.0, 6.0), Align2::RIGHT_TOP, ic::STAR, FontId::new(17.0, FontFamily::Name("fill".into())), t.warm);
+                            p.text(art.right_top() + vec2(-6.0, 6.0), Align2::RIGHT_TOP, ic::STAR, FontId::new(17.0, FontFamily::Name("line".into())), t.warm);
                         }
                         let g = {
                             let mut job = text::LayoutJob::simple(e.title.clone(), FontId::proportional(14.0), t.ink, w - 4.0);
@@ -400,10 +400,10 @@ impl App {
                     p.rect_filled(r, 9.0, if resp.hovered() || resp.has_focus() { t.soft } else { t.card });
                     let c = look::COVERS[e.cover as usize % look::COVERS.len()];
                     let c = if e.folder { t.accent } else { Color32::from_rgb(c[0], c[1], c[2]) };
-                    p.text(r.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, if e.folder { ic::FOLDER } else { ic::NOTEBOOK }, FontId::new(21.0, FontFamily::Name("fill".into())), c);
+                    p.text(r.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, if e.folder { ic::FOLDER } else { ic::NOTEBOOK }, FontId::new(21.0, FontFamily::Name("line".into())), c);
                     p.with_clip_rect(r.with_max_x(r.right() - 230.0)).text(r.left_center() + vec2(48.0, 0.0), Align2::LEFT_CENTER, &e.title, FontId::proportional(14.5), t.ink);
                     if e.favorite {
-                        p.text(r.right_center() - vec2(200.0, 0.0), Align2::CENTER_CENTER, ic::STAR, FontId::new(15.0, FontFamily::Name("fill".into())), t.warm);
+                        p.text(r.right_center() - vec2(200.0, 0.0), Align2::CENTER_CENTER, ic::STAR, FontId::new(15.0, FontFamily::Name("line".into())), t.warm);
                     }
                     p.text(r.right_center() - vec2(14.0, 0.0), Align2::RIGHT_CENTER, self.detail(e), FontId::proportional(12.5), t.dim);
                     self.entry_actions(&resp, e, act);

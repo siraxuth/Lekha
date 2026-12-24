@@ -22,6 +22,15 @@ pub enum Lang {
     En,
 }
 
+/// Side of the window the floating tools hold on to.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Dock {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Look {
     Auto,
@@ -71,7 +80,17 @@ pub struct Config {
     pub scroll_adds: bool,
     /// With the dark theme, white paper is shown dark as well.
     pub night_paper: bool,
+    #[serde(skip_serializing)]
     pub toolbar_bottom: bool,
+    /// Where the floating tools sit.
+    pub dock: Dock,
+    pub dock_size: f32,
+    /// Tools with a button of their own rather than a place in a group.
+    pub pins: Vec<String>,
+    /// Show colours and widths beside the tools.
+    pub dock_options: bool,
+    /// Seconds a laser trail takes to fade once the pen is lifted.
+    pub laser_fade: f32,
     pub grid_view: bool,
     pub sort: u8,
     pub ui_scale: f32,
@@ -118,6 +137,11 @@ impl Default for Config {
             scroll_adds: true,
             night_paper: true,
             toolbar_bottom: false,
+            dock: Dock::Top,
+            dock_size: 1.0,
+            pins: vec![],
+            dock_options: true,
+            laser_fade: 1.2,
             grid_view: true,
             sort: 0,
             ui_scale: 1.0,
@@ -149,6 +173,10 @@ pub fn config_file() -> PathBuf {
 pub fn models_dir() -> PathBuf {
     std::env::var_os("LEKHA_MODELS").map_or_else(|| base(dirs::data_dir, "data").join("models"), PathBuf::from)
 }
+/// The writer's own letters.
+pub fn hand_file() -> PathBuf {
+    base(dirs::data_dir, "data").join("handwriting.json")
+}
 pub fn elements_dir() -> PathBuf {
     base(dirs::data_dir, "data").join("elements")
 }
@@ -159,8 +187,13 @@ fn run_dir() -> PathBuf {
 impl Config {
     pub fn load() -> Self {
         let f = config_file();
-        match fs::read(&f).map(|b| serde_json::from_slice(&b)) {
-            Ok(Ok(c)) => c,
+        match fs::read(&f).map(|b| serde_json::from_slice::<Self>(&b)) {
+            Ok(Ok(mut c)) => {
+                if std::mem::take(&mut c.toolbar_bottom) {
+                    c.dock = Dock::Bottom;
+                }
+                c
+            }
             Ok(Err(e)) => {
                 log::warn!("settings unreadable, starting fresh: {e}");
                 let _ = fs::rename(&f, f.with_extension("broken.json"));

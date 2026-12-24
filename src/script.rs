@@ -170,6 +170,7 @@ impl Script {
                             crate::model::Kind::Text(t) => format!("text {:?} size {:.1}", t.text, t.size),
                             crate::model::Kind::Math(m) => format!("math {:?}", m.latex),
                             crate::model::Kind::Stroke(s) if s.brush == crate::model::Brush::Shape => format!("shape {} points", s.pts.len()),
+                            crate::model::Kind::Graph(g) => format!("graph {:?}", g.curves.iter().map(|c| c.src.as_str()).collect::<Vec<_>>()),
                             _ => continue,
                         };
                         println!("  {rest} {k} at {:.0},{:.0} {:.0}x{:.0} ink {}", b.x0, b.y0, b.w(), b.h(), i.ink.len());
@@ -195,6 +196,32 @@ impl Script {
                     t.add(t.cur, v);
                 }
             }
+            // penhand <x> <y> <size> <font>|<text>: single pen strokes, as if just written
+            "penhand" => {
+                let (a, text) = rest.split_once('|').unwrap_or((rest, ""));
+                let font = a.splitn(4, ' ').nth(3).unwrap_or("Mali");
+                let v = crate::hwr::sample::pen(text, font, nums[0], nums[1], nums[2]);
+                if let Some(t) = app.open.and_then(|i| app.tabs.get_mut(i)) {
+                    v.into_iter().for_each(|i| t.write_as_pen(i, &app.s));
+                }
+            }
+            // cfg <setting> <json>
+            "cfg" => {
+                let (k, v) = rest.split_once(' ').unwrap_or((rest, "null"));
+                let new = serde_json::to_value(&app.s.cfg).and_then(|mut c| {
+                    c[k] = serde_json::from_str(v)?;
+                    serde_json::from_value(c)
+                });
+                match new {
+                    Ok(c) => app.s.cfg = c,
+                    Err(e) => println!("cfg {rest}: {e}"),
+                }
+            }
+            "plot" => {
+                if let Some(p) = &mut app.plot {
+                    p.g.curves = rest.split(';').enumerate().map(|(i, s)| crate::graph::Curve { src: s.trim().into(), color: crate::graph::COLORS[i % 6] }).collect();
+                }
+            }
             "open" => app.open_path(std::path::Path::new(rest)),
             "import" => drop(app.tx.send(crate::app::Msg::Import { files: vec![rest.into()], into: crate::app::Dest::Folder(app.lib.dir.clone()) })),
             "export" => {
@@ -214,7 +241,7 @@ impl Script {
             "state" => match app.open.and_then(|i| app.tabs.get(i)) {
                 Some(t) => {
                     let p = &t.nb.pages[t.cur];
-                    let kinds: Vec<&str> = p.items().iter().map(|i| match &i.kind { crate::model::Kind::Stroke(_) => "S", crate::model::Kind::Text(_) => "T", crate::model::Kind::Math(_) => "M", crate::model::Kind::Picture(_) => "P", crate::model::Kind::Tape(_) => "C" }).collect();
+                    let kinds: Vec<&str> = p.items().iter().map(|i| match &i.kind { crate::model::Kind::Stroke(_) => "S", crate::model::Kind::Text(_) => "T", crate::model::Kind::Math(_) => "M", crate::model::Kind::Picture(_) => "P", crate::model::Kind::Tape(_) => "C", crate::model::Kind::Graph(_) => "G" }).collect();
                     println!("{rest}: tabs={} page={}/{} items={} sel={} tool={:?} zoom={:.2} index={:?}", app.tabs.len(), t.cur + 1, t.nb.pages.len(), kinds.concat(), t.selected().len(), app.s.tool, t.zoom, p.index.replace('\n', " "));
                 }
                 None => println!("{rest}: library entries={} tabs={}", app.lib.entries.len(), app.tabs.len()),

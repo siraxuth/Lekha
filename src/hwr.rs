@@ -297,6 +297,11 @@ fn sensible(s: &str, j: &Judged, strict: u8) -> bool {
 }
 
 impl Recognizer {
+    /// What the writer's own letters make of a line, however doubtful.
+    pub fn own(&self, ink: &[Arc<Item>], letter: f32, base: f32) -> Option<String> {
+        self.hand().read(&hand::Lines::new(ink, letter, base), |_| true).map(|r| r.text)
+    }
+
     /// Read one line without knowing what it is.
     pub fn guess(&self, ink: &[Arc<Item>], stacked: bool, letter: f32, base: f32, have: [bool; 2], want: &Want) -> Result<Seen, String> {
         let go = || -> Res<Seen> {

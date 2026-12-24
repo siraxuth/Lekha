@@ -6,7 +6,7 @@
 |---|---|
 | IBM Plex Sans Thai, Sarabun, Mali, Itim, Sriracha, Charm | SIL Open Font License 1.1 (`assets/fonts/OFL-*.txt`) |
 | KaTeX fonts | SIL Open Font License 1.1 (`assets/katex/OFL.txt`) |
-| Phosphor Icons, reduced to the icons used | MIT (`assets/fonts/LICENSE-phosphor.txt`) |
+| Lucide icons, reduced to the icons used | ISC, some MIT (`assets/fonts/LICENSE-lucide.txt`) |
 
 ## Handwriting models (downloaded only when you ask for them)
 

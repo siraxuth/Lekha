@@ -69,7 +69,6 @@ pub fn fonts() -> FontDefinitions {
     add("ui", include_bytes!("../assets/fonts/IBMPlexSansThai-Regular.ttf"));
     add("ui-bold", include_bytes!("../assets/fonts/IBMPlexSansThai-SemiBold.ttf"));
     add("icons", include_bytes!("../assets/fonts/icons.ttf"));
-    add("icons-fill", include_bytes!("../assets/fonts/icons-fill.ttf"));
     for t in &text::FACES[..text::TEXT_FONTS] {
         f.font_data.insert(t.name.into(), Arc::new(FontData::from_static(t.data)));
         let mut v = vec![t.name.to_string(), "ui".into()];
@@ -79,7 +78,6 @@ pub fn fonts() -> FontDefinitions {
     let base = f.families[&FontFamily::Proportional].clone();
     let with = |first: &[&str]| first.iter().map(|s| s.to_string()).chain(base.iter().cloned()).collect::<Vec<_>>();
     f.families.insert(FontFamily::Name("bold".into()), with(&["ui-bold", "icons"]));
-    f.families.insert(FontFamily::Name("fill".into()), with(&["icons-fill", "ui"]));
     f.families.insert(FontFamily::Name("line".into()), with(&["icons", "ui"]));
     f.families.insert(FontFamily::Proportional, with(&["ui", "icons"]));
     f
@@ -162,20 +160,37 @@ pub fn icon(i: &str, size: f32) -> RichText {
     RichText::new(i).size(size)
 }
 
-/// Square icon button; filled glyph and tinted ground when active.
+/// Square icon button; tinted ground when active.
 pub fn tool(ui: &mut Ui, glyph: &str, active: bool, tip: &str) -> Response {
+    tool_sized(ui, glyph, active, tip, 42.0)
+}
+
+pub fn tool_sized(ui: &mut Ui, glyph: &str, active: bool, tip: &str, size: f32) -> Response {
     let t = theme(ui.ctx());
-    let (r, resp) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let bg = if active { t.soft } else if resp.hovered() { t.accent.gamma_multiply(0.10) } else { Color32::TRANSPARENT };
     ui.painter().rect_filled(r.shrink(1.0), 9.0, bg);
     if resp.has_focus() {
         ui.painter().rect_stroke(r.shrink(1.0), 9.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
     }
-    let fam = FontFamily::Name(if active { "fill" } else { "line" }.into());
+    let fam = FontFamily::Name("line".into());
     let c = if !ui.is_enabled() { t.dim.gamma_multiply(0.45) } else if active { t.accent } else { t.ink };
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, FontId::new(24.0, fam), c);
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, FontId::new(size * if glyph.is_ascii() || glyph == "ก" { 0.43 } else { 0.52 }, fam), c);
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, active, tip));
     resp.on_hover_text(tip)
+}
+
+/// A colour in the tool bar.
+pub fn dot(ui: &mut Ui, c: [u8; 4], active: bool) -> Response {
+    let t = theme(ui.ctx());
+    let (r, resp) = ui.allocate_exact_size(vec2(29.0, 40.0), Sense::click());
+    let p = ui.painter();
+    if active {
+        p.circle_stroke(r.center(), 13.0, Stroke::new(2.2, t.accent));
+    }
+    p.circle(r.center(), if active { 9.0 } else if resp.hovered() { 11.0 } else { 10.0 }, Color32::from_rgb(c[0], c[1], c[2]), Stroke::new(1.0, t.line));
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, active, format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])));
+    resp
 }
 
 pub fn swatch(ui: &mut Ui, c: [u8; 4], active: bool) -> Response {
@@ -258,4 +273,19 @@ pub const PAPER_COLORS: [[u8; 4]; 5] = [[255, 255, 255, 255], [255, 250, 232, 25
 pub fn checkmark(ui: &mut Ui, on: bool, label: &str) -> bool {
     let r = ui.add(Button::new(format!("{}   {label}", if on { ic::CHECK } else { "     " })).frame_when_inactive(false).min_size(vec2(220.0, 40.0)));
     r.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_has_a_picture() {
+        use skrifa::MetadataProvider;
+        let f = skrifa::FontRef::new(include_bytes!("../assets/fonts/icons.ttf")).unwrap();
+        for i in ic::ALL {
+            let c = i.chars().next().unwrap();
+            assert!(f.charmap().map(c).is_some_and(|g| g.to_u32() != 0), "{c:?}");
+        }
+    }
 }

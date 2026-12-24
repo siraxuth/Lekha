@@ -9,6 +9,7 @@ use crate::{
     model::{self, A4, Background, Brush, History, Id, Item, Items, Kind, Notebook, Pt, Rgba, Stroke, Tape, Text, now_ms},
     pen::PenEvent,
     render::{Assets, Scene, lock},
+    ruler::{Hit, Ruler},
     text, ui as look,
 };
 use eframe::egui::{self, Rect, *};
@@ -110,10 +111,18 @@ enum Act {
     Tape { page: usize, a: P, b: P },
     Select,
     Laser,
+    /// Moving the ruler, or turning it by the angle it was grabbed at.
+    Ruler { grab: Vec2, turn: Option<f32> },
+    /// A line along an edge of the ruler.
+    Edge { page: usize, side: f32, stroke: Stroke },
 }
 
 pub enum Ask {
     Convert(What),
+    /// Plot, or change, what is selected.
+    Plot,
+    /// Learn from this ink, which should read so.
+    Teach(Vec<Arc<Item>>, String),
     SaveElement(Vec<Arc<Item>>),
     ExportSelection(Vec<Arc<Item>>),
 }
@@ -143,7 +152,13 @@ pub struct Tab {
     /// Finished strokes drawn directly until their tiles catch up.
     fresh: Vec<(Id, u64, Arc<Item>)>,
     act: Act,
-    laser: Vec<Vec<(Pos2, Instant)>>,
+    /// Trails, and when the pen was lifted from each.
+    laser: Vec<(Vec<Pos2>, Option<Instant>)>,
+    pub ruler: Option<Ruler>,
+    /// Corners of the pages when they were drawn last.
+    shown: Vec<Pos2>,
+    /// Room the floating tools take: left, top, right, bottom.
+    pub inset: [f32; 4],
     view: Rect,
     /// Strokes written since the last tidy-up, with their page.
     pending: Vec<(Id, Id)>,
@@ -267,6 +282,9 @@ impl Tab {
             fresh: vec![],
             act: Act::None,
             laser: vec![],
+            ruler: None,
+            shown: vec![],
+            inset: [0.0; 4],
             view: Rect::NOTHING,
             pending: vec![],
             pen_up: Instant::now(),
@@ -365,10 +383,32 @@ impl Tab {
         self.zoom_by(k, self.view.center());
     }
 
+    /// The part of the view no tools cover.
+    fn free(&self) -> Rect {
+        let [l, t, r, b] = self.inset;
+        Rect::from_min_max(self.view.min + vec2(l, t), self.view.max - vec2(r, b))
+    }
+
+    /// Lay the ruler down in the middle of the view, or put it away.
+    pub fn toggle_ruler(&mut self) {
+        self.ruler = match self.ruler {
+            Some(_) => None,
+            None => Some(Ruler { at: self.to_doc(self.free().center()), angle: 0.0 }),
+        };
+    }
+
+    /// Page and place in the middle of what is seen.
+    pub fn middle(&self) -> (usize, P) {
+        let d = self.to_doc(self.free().center());
+        let o = self.shown.get(self.cur).copied().unwrap_or_default();
+        (self.cur, (d.x - o.x, d.y - o.y))
+    }
+
     fn fit_zoom(&self, horizontal: bool) -> f32 {
         let [w, h] = self.nb.pages.get(self.cur).map_or(A4, |p| if p.endless { A4 } else { p.size });
-        let across = (self.view.width() - 48.0) / w;
-        let z = if horizontal { across.min((self.view.height() - 32.0) / h) } else { across.min(1.7) };
+        let free = self.free();
+        let across = (free.width() - 48.0) / w;
+        let z = if horizontal { across.min((free.height() - 32.0) / h) } else { across.min(1.7) };
         z.clamp(0.15, 12.0)
     }
 
@@ -660,6 +700,7 @@ impl Tab {
             self.zoom = self.fit_zoom(horizontal);
         }
         let lay = self.layout(horizontal);
+        self.shown.clone_from(&lay);
         if let Some(i) = self.goto.take()
             && let Some(p) = self.nb.pages.get(i)
         {
@@ -668,7 +709,7 @@ impl Tab {
             self.cam = if horizontal {
                 vec2(lay[i].x + p.size[0] / 2.0, 0.0)
             } else {
-                vec2(0.0, lay[i].y + half.y - 12.0 / self.zoom)
+                vec2(0.0, lay[i].y + half.y - (12.0 + self.inset[1]) / self.zoom)
             };
         }
         if self.night != s.night {
@@ -715,7 +756,7 @@ impl Tab {
         self.collect(&ctx);
         self.draw_pages(&ctx, &painter, &lay, &visible, s, ppp, &t);
         self.draw_guide(&painter, &lay, s, &t);
-        self.draw_live(&painter, &lay);
+        self.draw_live(&painter, &lay, s);
         self.draw_overscroll(&painter, s, &t);
         self.selection_ui(ui, &painter, &lay, s, &t);
         self.editor_ui(ui, &lay);
@@ -758,15 +799,16 @@ impl Tab {
             return;
         }
         let half = self.view.size() / self.zoom / 2.0;
-        let pad = 60.0 / self.zoom;
-        let axis = |c: f32, lo: f32, hi: f32, half: f32, centre: bool| {
-            if hi - lo + 2.0 * pad <= 2.0 * half {
-                if centre { (lo + hi) / 2.0 } else { lo + half - 12.0 / self.zoom }
+        let i = self.inset.map(|v| v / self.zoom);
+        let axis = |c: f32, lo: f32, hi: f32, half: f32, centre: bool, before: f32, after: f32| {
+            let pad = 60.0 / self.zoom;
+            if hi - lo + 2.0 * pad.min(if centre { 20.0 / self.zoom } else { pad }) + before + after <= 2.0 * half {
+                if centre { (lo + hi + after - before) / 2.0 } else { lo + half - 12.0 / self.zoom - before }
             } else {
-                c.clamp(lo - pad + half, hi + pad - half)
+                c.clamp(lo - pad - before + half, hi + pad + after - half)
             }
         };
-        self.cam = vec2(axis(self.cam.x, b.min.x, b.max.x, half.x, true), axis(self.cam.y, b.min.y, b.max.y, half.y, horizontal));
+        self.cam = vec2(axis(self.cam.x, b.min.x, b.max.x, half.x, true, i[0], i[2]), axis(self.cam.y, b.min.y, b.max.y, half.y, horizontal, i[1], i[3]));
     }
 
     // ------------------------------------------------------------ tools
@@ -895,8 +937,45 @@ impl Tab {
         }
         let was_editing = self.edit.is_some();
         self.finish_edit();
+        let doc = self.to_doc(sm.pos);
+        if let Some(r) = self.ruler
+            && tool != Tool::Laser
+            && let Some(hit) = r.hit(doc, self.zoom)
+        {
+            match hit {
+                Hit::Close => {
+                    self.ruler = None;
+                    self.act = Act::Pan(sm.pos + vec2(f32::NAN, 0.0));
+                    return;
+                }
+                Hit::Turn => {
+                    self.act = Act::Ruler { grab: Vec2::ZERO, turn: Some((doc - r.at).angle() - r.angle) };
+                    return;
+                }
+                Hit::Body => {
+                    self.act = Act::Ruler { grab: r.at - doc, turn: None };
+                    return;
+                }
+                Hit::Edge(side) => {
+                    if tool.sized()
+                        && let Some((page, _)) = self.page_at(lay, sm.pos)
+                        && self.nb.pages[page].items.is_some()
+                    {
+                        self.drop_selection();
+                        let pr = s.preset(tool);
+                        let o = lay[page];
+                        let e = r.on_edge(doc, side, pr.width, self.zoom) - o;
+                        let p = Pt { x: e.x, y: e.y, p: 0.5, t: 0 };
+                        let brush = if tool == Tool::Highlighter { Brush::Highlighter } else { Brush::Shape };
+                        let stroke = Stroke { brush, color: pr.color, width: pr.width, fill: None, dashed: tool == Tool::Shape && s.shape_dashed, pts: vec![p, p], at: now_ms() };
+                        self.act = Act::Edge { page, side, stroke };
+                        return;
+                    }
+                }
+            }
+        }
         if tool == Tool::Laser {
-            self.laser.push(vec![(self.to_doc(sm.pos), Instant::now())]);
+            self.laser.push((vec![doc], None));
             self.act = Act::Laser;
             return;
         }
@@ -973,7 +1052,7 @@ impl Tab {
 
     fn drag(&mut self, ctx: &Context, lay: &[Pos2], sm: Sample, s: &mut Shared) {
         let page = match &self.act {
-            Act::Draw { page, .. } | Act::Erase { page, .. } | Act::Lasso { page, .. } | Act::Tape { page, .. } => *page,
+            Act::Draw { page, .. } | Act::Erase { page, .. } | Act::Lasso { page, .. } | Act::Tape { page, .. } | Act::Edge { page, .. } => *page,
             _ => self.sel.as_ref().map_or(0, |x| x.page),
         };
         let at = self.on_page(lay, page, sm.pos);
@@ -1039,8 +1118,25 @@ impl Tab {
                 }
             }
             Act::Laser => {
-                if let Some(l) = self.laser.last_mut() {
-                    l.push((doc, Instant::now()));
+                if let Some(l) = self.laser.last_mut()
+                    && l.0.last().is_none_or(|p| p.distance(doc) * zoom > 1.0)
+                {
+                    l.0.push(doc);
+                }
+            }
+            Act::Ruler { grab, turn } => {
+                if let Some(r) = &mut self.ruler {
+                    match turn {
+                        Some(g) => r.turn_to(doc, *g),
+                        None => r.at = doc + *grab,
+                    }
+                }
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+            }
+            Act::Edge { side, stroke, .. } => {
+                if let Some(r) = &self.ruler {
+                    let e = r.on_edge(doc, *side, stroke.width, zoom) - lay[page];
+                    stroke.pts[1] = Pt { x: e.x, y: e.y, p: 0.5, t: 0 };
                 }
             }
         }
@@ -1065,6 +1161,13 @@ impl Tab {
                 }
                 let it = Item::new(Kind::Stroke(stroke));
                 self.written(page, it, s);
+            }
+            Act::Edge { page, stroke, .. } => {
+                let (a, b) = (stroke.pts[0], stroke.pts[1]);
+                // A ruled line is already as neat as it gets, and three in a row are not a crossing-out.
+                if (a.x - b.x).hypot(a.y - b.y) * self.zoom > 3.0 {
+                    self.add(page, vec![Item::new(Kind::Stroke(stroke))]);
+                }
             }
             Act::Erase { page, before, hit, .. } => {
                 if hit {
@@ -1807,7 +1910,7 @@ impl Tab {
         }
     }
 
-    fn draw_live(&mut self, painter: &Painter, lay: &[Pos2]) {
+    fn draw_live(&mut self, painter: &Painter, lay: &[Pos2], s: &Shared) {
         let ppp = painter.ctx().pixels_per_point();
         let t = look::theme(painter.ctx());
         match &self.act {
@@ -1825,26 +1928,50 @@ impl Tab {
             }
             _ => {}
         }
-        // Laser trails fade out on their own.
-        let life = 1.1;
-        self.laser.iter_mut().for_each(|l| l.retain(|p| p.1.elapsed().as_secs_f32() < life));
-        self.laser.retain(|l| !l.is_empty());
-        for l in &self.laser {
-            for w in l.windows(2) {
-                let a = 1.0 - w[1].1.elapsed().as_secs_f32() / life;
-                let seg = [self.to_screen(w[0].0), self.to_screen(w[1].0)];
-                painter.line_segment(seg, Stroke2::new(9.0 * a, Color32::from_rgba_unmultiplied(255, 40, 40, (70.0 * a) as u8)));
-                painter.line_segment(seg, Stroke2::new(3.5 * a, Color32::from_rgba_unmultiplied(255, 60, 50, (255.0 * a) as u8)));
+        if let Some(r) = &self.ruler {
+            r.draw(painter, |p| self.to_screen(p), self.zoom, &t);
+        }
+        if let Act::Edge { page, stroke, .. } = &self.act {
+            mesh(painter, stroke, self.origin(lay[*page], ppp), self.zoom, self.dark(*page));
+            let (a, b) = (stroke.pts[0], stroke.pts[1]);
+            let cm = (a.x - b.x).hypot(a.y - b.y) / crate::ruler::CM;
+            let at = self.to_screen(lay[*page] + vec2(b.x, b.y)) + vec2(16.0, -26.0);
+            let g = painter.layout_no_wrap(format!("{cm:.1} cm"), FontId::proportional(14.0), t.ink);
+            painter.rect_filled(Rect::from_min_size(at, g.size()).expand2(vec2(7.0, 3.0)), 7.0, t.card);
+            painter.galley(at, g, t.ink);
+        }
+        // A laser trail stays whole while the pen is down and fades once it is lifted.
+        let life = s.cfg.laser_fade.clamp(0.2, 10.0);
+        let n = self.laser.len();
+        let held = matches!(self.act, Act::Laser);
+        for (i, l) in self.laser.iter_mut().enumerate() {
+            if l.1.is_none() && !(held && i + 1 == n) {
+                l.1 = Some(Instant::now());
             }
         }
-        if !self.laser.is_empty() {
-            painter.ctx().request_repaint();
+        self.laser.retain(|l| l.1.is_none_or(|t| t.elapsed().as_secs_f32() < life));
+        for (l, up) in &self.laser {
+            let a = up.map_or(1.0, |t| (1.0 - t.elapsed().as_secs_f32() / life).clamp(0.0, 1.0));
+            let v: Vec<Pos2> = l.iter().map(|p| self.to_screen(*p)).collect();
+            painter.line(v.clone(), Stroke2::new(10.0, Color32::from_rgba_unmultiplied(255, 40, 40, (70.0 * a) as u8)));
+            painter.line(v, Stroke2::new(3.5, Color32::from_rgba_unmultiplied(255, 60, 50, (255.0 * a) as u8)));
+            if up.is_some() {
+                painter.ctx().request_repaint();
+            }
         }
     }
 
     fn cursor(&self, ctx: &Context, resp: &Response, painter: &Painter, s: &Shared, t: &look::Theme) {
         let Some(p) = resp.hover_pos() else { return };
         if ctx.egui_is_using_pointer() && matches!(self.act, Act::None) {
+            return;
+        }
+        if let Some(r) = &self.ruler
+            && s.tool != Tool::Laser
+            && !matches!(self.act, Act::Draw { .. } | Act::Erase { .. })
+            && matches!(r.hit(self.to_doc(p), self.zoom), Some(Hit::Body | Hit::Turn | Hit::Close))
+        {
+            ctx.set_cursor_icon(if matches!(self.act, Act::Ruler { .. }) { CursorIcon::Grabbing } else { CursorIcon::Grab });
             return;
         }
         let erasing = matches!(self.act, Act::Erase { .. }) || s.tool == Tool::Eraser || s.pen_eraser;
@@ -1956,22 +2083,38 @@ impl Tab {
         // Floating actions, kept inside the view.
         let inks = self.selected().iter().any(|i| matches!(i.kind, Kind::Stroke(_)));
         let mut y = b.top() - 82.0;
-        if y < self.view.top() + 6.0 {
-            y = (b.bottom() + 14.0).min(self.view.bottom() - 52.0);
+        let free = self.free();
+        if y < free.top() + 6.0 {
+            y = (b.bottom() + 14.0).min(free.bottom() - 52.0);
         }
-        let x0 = (b.center().x - 250.0).clamp(self.view.left() + 6.0, (self.view.right() - 540.0).max(self.view.left() + 6.0));
+        let x0 = (b.center().x - 250.0).clamp(free.left() + 6.0, (free.right() - 540.0).max(free.left() + 6.0));
         Area::new(ui.scope_id().with("selbar")).order(Order::Middle).fixed_pos(pos2(x0, y)).show(&ctx, |ui| {
             Frame::popup(ui.style()).inner_margin(4).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if inks {
-                        if ui.add(Button::new(format!("{} {}", ic::MAGIC_WAND, s.t("เป็นข้อความ", "To text"))).fill(t.soft)).clicked() {
+                        if look::tool(ui, ic::TEXT_T, false, s.t("แปลงเป็นข้อความ", "Convert to text")).clicked() {
                             s.asks.push(Ask::Convert(What::Text));
                         }
-                        if ui.add(Button::new(format!("{} {}", ic::FUNCTION, s.t("เป็นสมการ", "To math"))).fill(t.soft)).clicked() {
+                        if look::tool(ui, ic::FUNCTION, false, s.t("แปลงเป็นสมการ", "Convert to a formula")).clicked() {
                             s.asks.push(Ask::Convert(What::Math));
                         }
                         look::sep(ui);
+                    }
+                    let sel = self.selected();
+                    let graph = sel.iter().any(|i| matches!(i.kind, Kind::Graph(_)));
+                    let plots = sel.iter().any(|i| match &i.kind {
+                        Kind::Math(m) => crate::graph::parse(&m.latex).is_ok(),
+                        Kind::Text(t) => t.text.len() > 2 && crate::graph::parse(&t.text).is_ok(),
+                        _ => false,
+                    });
+                    if (graph || plots) && look::tool(ui, ic::GRAPH, false, if graph { s.t("แก้กราฟนี้", "Change this graph") } else { s.t("วาดกราฟของสมการนี้", "Plot this equation") }).clicked() {
+                        s.asks.push(Ask::Plot);
+                    }
+                    if let Some((ink, text)) = teachable(&sel)
+                        && look::tool(ui, ic::SIGNATURE, false, s.t("สอนว่าลายมือนี้คือคำว่าอะไร", "Teach what this handwriting says")).clicked()
+                    {
+                        s.asks.push(Ask::Teach(ink, text));
                     }
                     if self.selected().iter().any(|i| !i.ink.is_empty()) && look::tool(ui, ic::ARROW_COUNTER_CLOCKWISE, false, s.t("กลับเป็นลายมือเดิม", "Back to my handwriting")).clicked() {
                         self.unneat();
@@ -2057,6 +2200,23 @@ impl Tiles {
 }
 
 type Stroke2 = egui::Stroke;
+
+/// One line of handwriting, bare or already made neat, that could serve as a lesson.
+fn teachable(sel: &[Arc<Item>]) -> Option<(Vec<Arc<Item>>, String)> {
+    let bare = |s: &Stroke| !matches!(s.brush, Brush::Shape | Brush::Highlighter);
+    let (mut ink, mut text) = (vec![], vec![]);
+    for i in sel {
+        match &i.kind {
+            Kind::Stroke(s) if bare(s) => ink.push(i.clone()),
+            Kind::Text(t) if !i.ink.is_empty() => {
+                ink.extend(i.ink.iter().map(|s| Item::new(Kind::Stroke(s.clone()))));
+                text.push(t.text.clone());
+            }
+            _ => return None,
+        }
+    }
+    (!ink.is_empty() && ink.len() < 150 && assist::rows(&ink).len() == 1).then(|| (ink, text.join(" ")))
+}
 
 fn apply_shape(s: &mut Stroke, v: &[P]) {
     s.pts = v.iter().map(|p| Pt { x: p.0, y: p.1, p: 0.5, t: 0 }).collect();

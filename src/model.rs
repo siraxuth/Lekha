@@ -203,6 +203,7 @@ pub enum Kind {
     Math(Math),
     Picture(Picture),
     Tape(Tape),
+    Graph(crate::graph::Graph),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -250,6 +251,8 @@ impl Item {
                 r
             }
             Kind::Tape(t) => Rect::xywh(t.rect),
+            // The names of the axes stand a little outside.
+            Kind::Graph(g) => Rect::xywh([g.pos[0], g.pos[1], g.size[0], g.size[1]]).grow(22.0 * (g.size[0].min(g.size[1]) / 300.0).clamp(0.35, 3.0)),
         }
     }
 
@@ -294,6 +297,13 @@ impl Item {
                 let (x, y) = f(t.rect[0], t.rect[1]);
                 t.rect = [x, y, t.rect[2] * sx.abs(), t.rect[3] * sy.abs()];
             }
+            // Axes stay level; only the middle goes round.
+            Kind::Graph(g) => {
+                let [w, h] = g.size;
+                let (cx, cy) = f(g.pos[0] + w / 2.0, g.pos[1] + h / 2.0);
+                g.size = [(w * sx.abs()).max(40.0), (h * sy.abs()).max(40.0)];
+                g.pos = [cx - g.size[0] / 2.0, cy - g.size[1] / 2.0];
+            }
         }
     }
 
@@ -312,6 +322,10 @@ impl Item {
             Kind::Text(t) => rgb(&mut t.color),
             Kind::Math(m) => rgb(&mut m.color),
             Kind::Tape(t) => rgb(&mut t.color),
+            Kind::Graph(g) => match &mut g.curves[..] {
+                [one] => rgb(&mut one.color),
+                _ => rgb(&mut g.color),
+            },
             Kind::Picture(_) => {}
         }
     }
