@@ -98,6 +98,7 @@ pub struct Config {
     /// Show colours and widths beside the tools.
     pub dock_options: bool,
     /// Seconds without the pen after which everything drawn with the laser goes away.
+    #[serde(alias = "laser_fade")]
     pub laser_hold: f32,
     pub grid_view: bool,
     pub sort: u8,
