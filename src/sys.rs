@@ -72,6 +72,8 @@ pub struct Config {
     pub conv_digits: bool,
     pub conv_math: bool,
     pub conv_figures: bool,
+    /// Lines and figures become exact as the pen lifts, and writing stays handwriting.
+    pub geometry: bool,
     /// 0: whatever looks sure, 1: only real words, 2: at least two of them.
     pub strict: u8,
     /// Seconds without writing before that happens.
@@ -85,12 +87,18 @@ pub struct Config {
     /// Where the floating tools sit.
     pub dock: Dock,
     pub dock_size: f32,
-    /// Tools with a button of their own rather than a place in a group.
+    /// What is on the bar, in order: a command, several joined by `+` that share a button, `-` for a
+    /// line, or a pen with its own colour. `None` is the usual set.
+    pub bar: Option<Vec<String>>,
+    /// Before 0.4: tools with a button of their own.
+    #[serde(skip_serializing)]
     pub pins: Vec<String>,
+    /// Parts of the second bar that are left out.
+    pub dock_hide: Vec<String>,
     /// Show colours and widths beside the tools.
     pub dock_options: bool,
-    /// Seconds a laser trail takes to fade once the pen is lifted.
-    pub laser_fade: f32,
+    /// Seconds without the pen after which everything drawn with the laser goes away.
+    pub laser_hold: f32,
     pub grid_view: bool,
     pub sort: u8,
     pub ui_scale: f32,
@@ -132,6 +140,7 @@ impl Default for Config {
             conv_digits: true,
             conv_math: true,
             conv_figures: true,
+            geometry: false,
             strict: 1,
             neat_after: 1.2,
             scroll_adds: true,
@@ -139,9 +148,11 @@ impl Default for Config {
             toolbar_bottom: false,
             dock: Dock::Top,
             dock_size: 1.0,
+            bar: None,
             pins: vec![],
+            dock_hide: vec![],
             dock_options: true,
-            laser_fade: 1.2,
+            laser_hold: 2.0,
             grid_view: true,
             sort: 0,
             ui_scale: 1.0,
@@ -184,13 +195,38 @@ fn run_dir() -> PathBuf {
     base(|| dirs::runtime_dir().or_else(dirs::cache_dir), "run")
 }
 
+/// What becomes of ink by itself.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Help {
+    Nothing,
+    Figures,
+    Everything,
+}
+
 impl Config {
+    pub fn help(&self) -> Help {
+        if self.geometry {
+            Help::Figures
+        } else if self.neat {
+            Help::Everything
+        } else {
+            Help::Nothing
+        }
+    }
+    pub fn set_help(&mut self, h: Help) {
+        self.geometry = h == Help::Figures;
+        self.neat = h == Help::Everything;
+    }
     pub fn load() -> Self {
         let f = config_file();
         match fs::read(&f).map(|b| serde_json::from_slice::<Self>(&b)) {
             Ok(Ok(mut c)) => {
                 if std::mem::take(&mut c.toolbar_bottom) {
                     c.dock = Dock::Bottom;
+                }
+                let pins = std::mem::take(&mut c.pins);
+                if c.bar.is_none() && !pins.is_empty() {
+                    c.bar = Some(crate::dock::usual(&pins));
                 }
                 c
             }

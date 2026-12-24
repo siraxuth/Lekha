@@ -8,6 +8,7 @@ mod canvas;
 mod dock;
 mod editor;
 mod export;
+mod geometry;
 mod graph;
 mod hand;
 mod hwr;

@@ -3,6 +3,7 @@
 use crate::{
     assist,
     app::{Shared, Tool},
+    geometry,
     hwr::{Want, What},
     icons as ic,
     ink::{self, Smoother},
@@ -10,6 +11,7 @@ use crate::{
     pen::PenEvent,
     render::{Assets, Scene, lock},
     ruler::{Hit, Ruler},
+    sys::Help,
     text, ui as look,
 };
 use eframe::egui::{self, Rect, *};
@@ -93,6 +95,8 @@ enum Drag {
     Move { from: P, d: P },
     Scale { k: f32 },
     Turn { a: f32 },
+    /// A corner of the one figure that is selected.
+    Knob { k: usize, to: P },
 }
 
 pub struct Editing {
@@ -105,7 +109,7 @@ pub struct Editing {
 enum Act {
     None,
     Pan(Pos2),
-    Draw { page: usize, stroke: Stroke, smooth: Smoother, begun: Instant, still: (P, Instant), snapped: bool },
+    Draw { page: usize, stroke: Stroke, smooth: Smoother, begun: Instant, still: (P, Instant), snapped: Option<(Vec<P>, P)> },
     Erase { page: usize, last: P, before: Items, hit: bool, path: Vec<P> },
     Lasso { page: usize, pts: Vec<P> },
     Tape { page: usize, a: P, b: P },
@@ -152,8 +156,9 @@ pub struct Tab {
     /// Finished strokes drawn directly until their tiles catch up.
     fresh: Vec<(Id, u64, Arc<Item>)>,
     act: Act,
-    /// Trails, and when the pen was lifted from each.
-    laser: Vec<(Vec<Pos2>, Option<Instant>)>,
+    /// Everything drawn with the laser since it last went away, and when the pen was lifted.
+    laser: Vec<Vec<Pos2>>,
+    laser_up: Instant,
     pub ruler: Option<Ruler>,
     /// Corners of the pages when they were drawn last.
     shown: Vec<Pos2>,
@@ -282,6 +287,7 @@ impl Tab {
             fresh: vec![],
             act: Act::None,
             laser: vec![],
+            laser_up: Instant::now(),
             ruler: None,
             shown: vec![],
             inset: [0.0; 4],
@@ -519,6 +525,16 @@ impl Tab {
         let v = self.pick(page, &ids);
         self.fresh.extend(v.into_iter().filter(|i| matches!(i.kind, Kind::Stroke(_))).take(400).map(|i| (id, rev, i)));
         self.select(page, ids);
+    }
+
+    fn map_shapes(&mut self, f: impl Fn(&mut Stroke)) {
+        self.map_selection(|i| {
+            if let Kind::Stroke(s) = &mut i.kind
+                && s.brush == Brush::Shape
+            {
+                f(s);
+            }
+        });
     }
 
     fn restack(&mut self, front: bool) {
@@ -842,13 +858,14 @@ impl Tab {
         }
         // Holding still turns a rough line into a clean one.
         if let Act::Draw { stroke, still, begun, snapped, .. } = &mut self.act
-            && !*snapped
+            && snapped.is_none()
         {
             let wait = Duration::from_millis(550);
             if s.cfg.hold_to_shape && stroke.brush != Brush::Shape && still.1.elapsed() > wait && begun.elapsed() > Duration::from_millis(650) {
-                *snapped = true;
-                if let Some(v) = ink::recognize(&stroke.pts) {
+                *snapped = Some((vec![], still.0));
+                if let Some(v) = exact(&stroke.pts) {
                     apply_shape(stroke, &v);
+                    *snapped = Some((v, still.0));
                 }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(60));
@@ -980,7 +997,7 @@ impl Tab {
             }
         }
         if tool == Tool::Laser {
-            self.laser.push((vec![doc], None));
+            self.laser.push(vec![doc]);
             self.act = Act::Laser;
             return;
         }
@@ -1048,7 +1065,7 @@ impl Tab {
                     smooth,
                     begun: Instant::now(),
                     still: (at, Instant::now()),
-                    snapped: false,
+                    snapped: None,
                 };
                 s.stroke_t0 = sm.t;
             }
@@ -1074,7 +1091,11 @@ impl Tab {
                 }
             }
             Act::Draw { stroke, smooth, still, snapped, .. } => {
-                if *snapped {
+                if let Some((v, from)) = snapped {
+                    // Still holding: pull the figure to size, or a line to its end.
+                    if !v.is_empty() && geometry::dist(*from, at) * zoom > 6.0 {
+                        apply_shape(stroke, &geometry::stretch(v, *from, at));
+                    }
                     return;
                 }
                 let p = smooth.feed(Pt { x: at.0, y: at.1, p: s.curve(sm.p), t: sm.t.wrapping_sub(s.stroke_t0).min(3_600_000) });
@@ -1114,6 +1135,7 @@ impl Tab {
                             let near = (r / step).round() * step;
                             *a = if (r - near).abs() < 0.04 { near } else { r };
                         }
+                        Drag::Knob { to, .. } => *to = at,
                         Drag::No => {}
                     }
                     if self.hide.is_empty() {
@@ -1124,9 +1146,9 @@ impl Tab {
             }
             Act::Laser => {
                 if let Some(l) = self.laser.last_mut()
-                    && l.0.last().is_none_or(|p| p.distance(doc) * zoom > 1.0)
+                    && l.last().is_none_or(|p| p.distance(doc) * zoom > 1.0)
                 {
-                    l.0.push(doc);
+                    l.push(doc);
                 }
             }
             Act::Ruler { grab, turn } => {
@@ -1150,11 +1172,22 @@ impl Tab {
     fn release(&mut self, lay: &[Pos2], s: &mut Shared, pos: Pos2) {
         match std::mem::replace(&mut self.act, Act::None) {
             Act::Draw { page, mut stroke, snapped, .. } => {
-                if s.tool == Tool::Shape && stroke.brush == Brush::Ball && !snapped {
-                    if let Some(v) = ink::recognize(&stroke.pts) {
+                if s.tool == Tool::Shape && stroke.brush == Brush::Ball && snapped.is_none() {
+                    // A tap picks up a figure to change it.
+                    let b = ink::path_rect(&stroke.pts);
+                    if b.w().max(b.h()) * self.zoom < 5.0 {
+                        let p = (stroke.pts[0].x, stroke.pts[0].y);
+                        let r = 8.0 / self.zoom;
+                        if let Some(i) = self.nb.pages[page].items().iter().rev().find(|i| matches!(&i.kind, Kind::Stroke(s) if s.brush == Brush::Shape && ink::touches(s, p, p, r))).map(|i| i.id) {
+                            self.select(page, [i].into());
+                            return;
+                        }
+                    }
+                    if let Some(mut v) = exact(&stroke.pts) {
+                        self.attract(page, &mut v, 14.0 / self.zoom.max(0.5));
                         apply_shape(&mut stroke, &v);
                     }
-                } else if !snapped {
+                } else if snapped.is_none() {
                     stroke.pts = ink::thin(stroke.pts, 0.06);
                 }
                 if stroke.brush == Brush::Shape {
@@ -1224,10 +1257,16 @@ impl Tab {
                     Drag::Move { d, .. } if d.0.hypot(d.1) * self.zoom > 2.0 => self.drop_selected_at(lay, page, pos, d),
                     Drag::Scale { k } => self.map_selection(|i| i.transform([r.x0, r.y0], k, k, 0.0, [0.0; 2])),
                     Drag::Turn { a } => self.map_selection(|i| i.transform(c, 1.0, 1.0, a, [0.0; 2])),
+                    Drag::Knob { k, to } => {
+                        if let Some(v) = self.reshaped(k, to) {
+                            self.map_selection(|i| if let Kind::Stroke(s) = &mut i.kind { apply_shape(s, &v) });
+                        }
+                    }
                     _ => {}
                 }
                 self.unhide();
             }
+            Act::Laser => self.laser_up = Instant::now(),
             _ => {}
         }
     }
@@ -1363,13 +1402,98 @@ impl Tab {
             }
         }
         let iid = it.id;
-        self.add(page, vec![it]);
+        let figure = if inks { self.at_once(page, st, s) } else { None };
+        self.add(page, vec![it.clone()]);
+        if let Some(v) = figure {
+            // Two steps, so that undoing brings back the ink as it was drawn.
+            let mut c = (*it).clone();
+            if let Kind::Stroke(st) = &mut c.kind {
+                c.ink = vec![st.clone()];
+                apply_shape(st, &v);
+            }
+            let c = Arc::new(c);
+            let all = self.nb.pages[page].items().iter().map(|i| if i.id == iid { c.clone() } else { i.clone() }).collect();
+            self.put(page, all);
+            let rev = self.nb.pages[page].rev;
+            self.fresh.retain(|f| f.2.id != iid);
+            self.fresh.push((id, rev, c));
+            return;
+        }
         if inks {
             self.pending.push((id, iid));
             if s.cfg.level {
                 self.watch_line(page);
             }
         }
+    }
+
+    /// The figure this stroke becomes the moment the pen is lifted, if it is clearly one.
+    fn at_once(&self, page: usize, st: &Stroke, s: &Shared) -> Option<Vec<P>> {
+        let c = &s.cfg;
+        let tidy = c.help() == Help::Everything && c.conv_figures;
+        if !c.geometry && !tidy {
+            return None;
+        }
+        // Writing close by tells how large letters are; without any, the ruling does.
+        let b = ink::path_rect(&st.pts);
+        let around = b.grow(110.0);
+        let near: Vec<_> = self.nb.pages[page].items().iter().filter(|i| {
+            let r = assist::path_box(i);
+            matches!(&i.kind, Kind::Stroke(s) if !matches!(s.brush, Brush::Shape | Brush::Highlighter)) && r.hits(&around) && r.w().max(r.h()) < 44.0
+        }).cloned().collect();
+        let h = if near.len() > 1 { assist::letter(&near).clamp(8.0, 28.0) } else { self.rule(page, b.y1).map_or(15.0, |r| 0.6 * r.1) };
+        let mut v = geometry::clean(&st.pts, h)?;
+        if !c.geometry {
+            // The bar of a fraction must wait until the formula is read, and round letters may be large.
+            let ring = v.len() > 3 && geometry::dist(v[0], v[v.len() - 1]) < 0.05;
+            if (c.conv_math && !ring) || b.w().hypot(b.h()) < (2.6 * h).max(48.0) {
+                return None;
+            }
+        }
+        self.attract(page, &mut v, (0.9 * h).max(11.0 / self.zoom.max(0.5)));
+        Some(v)
+    }
+
+    /// Let the ends of a line find the figures already there.
+    fn attract(&self, page: usize, v: &mut [P], reach: f32) {
+        if let [a, b] = v {
+            let r = model::Rect::new(a.0, a.1, b.0, b.1).grow(reach + 2.0);
+            [*a, *b] = geometry::Magnets::of(self.nb.pages[page].items().iter(), &r).line([*a, *b], reach);
+        }
+    }
+
+    /// The one figure that is selected.
+    fn figure(&self) -> Option<Stroke> {
+        let v = self.sel.as_ref().filter(|x| x.ids.len() == 1).map(|_| self.selected())?;
+        match &v.first()?.kind {
+            Kind::Stroke(s) if s.brush == Brush::Shape => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// The selected figure with corner `k` pulled to `to`, or to what is close to it.
+    fn reshaped(&self, k: usize, to: P) -> Option<Vec<P>> {
+        let x = self.sel.as_ref()?;
+        let v = geometry::path(&self.figure()?);
+        let reach = 9.0 / self.zoom;
+        let mut to = to;
+        let n = geometry::knobs(&v);
+        if v.len() < 15 {
+            let near = model::Rect::new(to.0, to.1, to.0, to.1).grow(reach + 2.0);
+            let others = self.nb.pages[x.page].items().iter().filter(|i| !x.ids.contains(&i.id));
+            if let Some(p) = geometry::Magnets::of(others, &near).pull(to, reach) {
+                to = p;
+            } else {
+                // The sides on both sides of this corner like to run at round angles.
+                let ring = n.len() < v.len();
+                let next = if k + 1 < n.len() { Some(k + 1) } else { ring.then_some(0) };
+                let last = if k > 0 { Some(k - 1) } else { ring.then(|| n.len() - 1) };
+                if let Some(p) = [next, last].into_iter().flatten().find_map(|j| geometry::level_from(n[j], to)) {
+                    to = p;
+                }
+            }
+        }
+        Some(geometry::reshape(&v, k, to))
     }
 
     fn strike(&mut self, page: usize, x: assist::Scratch) {
@@ -1466,7 +1590,7 @@ impl Tab {
 
         // Drawings first.
         let mut rest = vec![];
-        if s.cfg.neat && s.cfg.conv_figures {
+        if s.cfg.help() == Help::Everything && s.cfg.conv_figures {
             let mut lines: Vec<(Id, [P; 2])> = vec![];
             for i in &ink {
                 let Kind::Stroke(st) = &i.kind else { continue };
@@ -1511,6 +1635,15 @@ impl Tab {
         // Curves and sketches are neither levelled nor read.
         rest.retain(|i| !assist::drawn(i, h));
 
+        // What is written at a figure or above a drawn fraction bar has its place already.
+        let sides: Vec<model::Rect> = self.nb.pages[page].items().iter().filter_map(|i| match &i.kind {
+            Kind::Stroke(s) if s.brush == Brush::Shape && !ids.contains(&i.id) => Some(s.pts.windows(2).map(|w| model::Rect::new(w[0].x, w[0].y, w[1].x, w[1].y)).collect::<Vec<_>>()),
+            _ => None,
+        }).flatten().collect();
+        let beside = |r: &[Arc<Item>]| {
+            let b = assist::path_bounds(r).grow(1.5 * h);
+            sides.iter().any(|s| s.hits(&b))
+        };
         let mut rows = vec![];
         for r in assist::rows(&rest) {
             let lh = if r.len() > 2 { assist::letter(&r) } else { h };
@@ -1520,7 +1653,7 @@ impl Tab {
             if !flat && let Some(b) = assist::baseline(&r, lh) {
                 let g = self.guide.filter(|g| g.page == id && (b.y((b.x0 + b.x1) / 2.0) - g.y).abs() < (1.0 + 0.1 * (b.x1 - b.x0) / lh).min(2.2) * lh);
                 base = b.y(b.x0);
-                if s.cfg.level {
+                if s.cfg.level && !beside(&r) {
                     base = g.map_or_else(|| self.target(page, &b, lh), |g| g.y);
                     r = assist::level(&r, &b, lh, base);
                     self.guide = Some(Guide { page: id, x0: g.map_or(b.x0, |g| g.x0.min(b.x0)), y: base, letter: lh });
@@ -1945,24 +2078,20 @@ impl Tab {
             painter.rect_filled(Rect::from_min_size(at, g.size()).expand2(vec2(7.0, 3.0)), 7.0, t.card);
             painter.galley(at, g, t.ink);
         }
-        // A laser trail stays whole while the pen is down and fades once it is lifted.
-        let life = s.cfg.laser_fade.clamp(0.2, 10.0);
-        let n = self.laser.len();
-        let held = matches!(self.act, Act::Laser);
-        for (i, l) in self.laser.iter_mut().enumerate() {
-            if l.1.is_none() && !(held && i + 1 == n) {
-                l.1 = Some(Instant::now());
-            }
+        // All of it stays while the pen is down or comes back in time, and then goes together.
+        let over = if matches!(self.act, Act::Laser) { 0.0 } else { self.laser_up.elapsed().as_secs_f32() - s.cfg.laser_hold.clamp(0.3, 20.0) };
+        const FADE: f32 = 0.6;
+        if over > FADE {
+            self.laser.clear();
         }
-        self.laser.retain(|l| l.1.is_none_or(|t| t.elapsed().as_secs_f32() < life));
-        for (l, up) in &self.laser {
-            let a = up.map_or(1.0, |t| (1.0 - t.elapsed().as_secs_f32() / life).clamp(0.0, 1.0));
+        let a = 1.0 - (over / FADE).clamp(0.0, 1.0);
+        if !self.laser.is_empty() {
+            painter.ctx().request_repaint_after(Duration::from_secs_f32((-over).max(0.0)));
+        }
+        for l in &self.laser {
             let v: Vec<Pos2> = l.iter().map(|p| self.to_screen(*p)).collect();
             painter.line(v.clone(), Stroke2::new(10.0, Color32::from_rgba_unmultiplied(255, 40, 40, (70.0 * a) as u8)));
             painter.line(v, Stroke2::new(3.5, Color32::from_rgba_unmultiplied(255, 60, 50, (255.0 * a) as u8)));
-            if up.is_some() {
-                painter.ctx().request_repaint();
-            }
         }
     }
 
@@ -2025,6 +2154,19 @@ impl Tab {
         let ppp = ctx.pixels_per_point();
         let o = self.origin(lay[page], ppp);
         let at = |x: f32, y: f32| o + vec2(x, y) * self.zoom;
+        let fig = self.figure();
+        if let (Drag::Knob { k, to }, Some(st)) = (drag, &fig) {
+            if let Some(v) = self.reshaped(k, to) {
+                let mut st = st.clone();
+                apply_shape(&mut st, &v);
+                mesh(painter, &st, o, self.zoom, self.dark(page));
+                measures(painter, &v, at, t);
+                for p in geometry::knobs(&v) {
+                    painter.circle(at(p.0, p.1), 5.0, t.card, Stroke2::new(2.0, t.accent));
+                }
+            }
+            return;
+        }
         if drag != Drag::No {
             // Drag a picture of the selection instead of re-rendering it.
             if x.tex.is_none() {
@@ -2050,7 +2192,7 @@ impl Tab {
                     let (dx, dy) = (x - c.0, y - c.1);
                     at(c.0 + dx * cs - dy * sn, c.1 + dx * sn + dy * cs)
                 }
-                Drag::No => at(x, y),
+                Drag::No | Drag::Knob { .. } => at(x, y),
             };
             let quad = [f(g.x0, g.y0), f(g.x1, g.y0), f(g.x1, g.y1), f(g.x0, g.y1)];
             if !self.hide.is_empty()
@@ -2068,7 +2210,7 @@ impl Tab {
             painter.extend(Shape::dashed_line(&v, Stroke2::new(1.4, t.accent), 6.0, 4.0));
             return;
         }
-        let b = Rect::from_min_max(at(r.x0, r.y0), at(r.x1, r.y1)).expand(5.0);
+        let b = Rect::from_min_max(at(r.x0, r.y0), at(r.x1, r.y1)).expand(if fig.is_some() { 20.0 } else { 5.0 });
         painter.extend(Shape::dashed_line(&[b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom(), b.left_top()], Stroke2::new(1.4, t.accent), 6.0, 4.0));
         let turn = b.center_top() - vec2(0.0, 22.0);
         painter.line_segment([b.center_top(), turn], Stroke2::new(1.2, t.accent));
@@ -2082,11 +2224,26 @@ impl Tab {
                 self.act = Act::Select;
             }
         }
+        if let Some(st) = &fig {
+            let v = geometry::path(st);
+            measures(painter, &v, at, t);
+            for (k, q) in geometry::knobs(&v).into_iter().enumerate() {
+                let p = at(q.0, q.1);
+                let h = ui.interact(Rect::from_center_size(p, vec2(26.0, 26.0)), ui.scope_id().with(("knob", k)), Sense::drag()).on_hover_cursor(CursorIcon::Move);
+                painter.circle(p, if h.hovered() { 7.5 } else { 5.5 }, t.card, Stroke2::new(2.0, t.accent));
+                if h.is_pointer_button_down_on()
+                    && let Some(x) = &mut self.sel
+                {
+                    x.drag = Drag::Knob { k, to: q };
+                    self.act = Act::Select;
+                }
+            }
+        }
         if !matches!(self.act, Act::None) {
             return;
         }
         // Floating actions, kept inside the view.
-        let inks = self.selected().iter().any(|i| matches!(i.kind, Kind::Stroke(_)));
+        let inks = self.selected().iter().any(|i| matches!(&i.kind, Kind::Stroke(s) if s.brush != Brush::Shape));
         let mut y = b.top() - 82.0;
         let free = self.free();
         if y < free.top() + 6.0 {
@@ -2123,6 +2280,22 @@ impl Tab {
                     }
                     if self.selected().iter().any(|i| !i.ink.is_empty()) && look::tool(ui, ic::ARROW_COUNTER_CLOCKWISE, false, s.t("กลับเป็นลายมือเดิม", "Back to my handwriting")).clicked() {
                         self.unneat();
+                    }
+                    let shape = sel.iter().find_map(|i| if let Kind::Stroke(s) = &i.kind { (s.brush == Brush::Shape).then(|| s.clone()) } else { None });
+                    if let Some(st) = shape {
+                        for (g, k, tip) in [(ic::MINUS, 1.0 / 1.25, s.t("เส้นบางลง", "Thinner")), (ic::PLUS, 1.25, s.t("เส้นหนาขึ้น", "Thicker"))] {
+                            if look::tool(ui, g, false, tip).clicked() {
+                                self.map_shapes(|s| s.width = (s.width * k).clamp(0.3, 60.0));
+                            }
+                        }
+                        if look::tool(ui, ic::DASHED, st.dashed, s.t("เส้นประ", "Dashed line")).clicked() {
+                            self.map_shapes(|s| s.dashed = !st.dashed);
+                        }
+                        if ink::closed(&st) && look::tool(ui, ic::FILL, st.fill.is_some(), s.t("ระบายพื้น", "Fill")).clicked() {
+                            let on = st.fill.is_none();
+                            self.map_shapes(|s| s.fill = (on && ink::closed(s)).then_some([s.color[0], s.color[1], s.color[2], 60]));
+                        }
+                        look::sep(ui);
                     }
                     if look::tool(ui, ic::COPY, false, s.t("คัดลอก", "Copy")).clicked() {
                         self.copy(s);
@@ -2221,6 +2394,48 @@ fn teachable(sel: &[Arc<Item>]) -> Option<(Vec<Arc<Item>>, String)> {
         }
     }
     (!ink.is_empty() && ink.len() < 150 && assist::rows(&ink).len() == 1).then(|| (ink, text.join(" ")))
+}
+
+/// A figure from the shape tool or a held pen, however small and rough.
+fn exact(pts: &[Pt]) -> Option<Vec<P>> {
+    geometry::clean(pts, 4.0).or_else(|| ink::recognize(pts))
+}
+
+/// Lengths of the sides and sizes of the angles, beside a figure in hand.
+fn measures(painter: &Painter, v: &[P], at: impl Fn(f32, f32) -> Pos2, t: &look::Theme) {
+    let label = |p: Pos2, s: String, c: Color32| {
+        let g = painter.layout_no_wrap(s, FontId::proportional(12.5), c);
+        let r = Align2::CENTER_CENTER.anchor_size(p, g.size());
+        painter.rect_filled(r.expand2(vec2(5.0, 2.0)), 6.0, t.card.gamma_multiply(0.92));
+        painter.galley(r.min, g, c);
+    };
+    let cm = |d: f32| format!("{:.1} cm", d / crate::ruler::CM);
+    match geometry::form(v) {
+        geometry::Form::Round { c, u, v } => {
+            let (a, b) = (u.0.hypot(u.1), v.0.hypot(v.1));
+            let s = if (a - b).abs() < 0.05 { format!("r {}", cm(a)) } else { format!("{} × {}", cm(2.0 * a), cm(2.0 * b)) };
+            label(at(c.0, c.1), s, t.ink);
+        }
+        geometry::Form::Corners { ring } if v.len() < 9 => {
+            let m = v.iter().fold((0.0, 0.0), |s, p| (s.0 + p.0 / v.len() as f32, s.1 + p.1 / v.len() as f32));
+            for w in v.windows(2) {
+                let (p, q) = (at(w[0].0, w[0].1), at(w[1].0, w[1].1));
+                if p.distance(q) < 46.0 {
+                    continue;
+                }
+                let n = (q - p).normalized().rot90();
+                let c = p.lerp(q, 0.5);
+                let out = if ring && n.dot(at(m.0, m.1) - c) > 0.0 { -n } else { n };
+                // Clear of the line, whichever way it runs.
+                label(c + out * (12.0 + 26.0 * out.x.abs() + 9.0 * out.y.abs()), cm(geometry::dist(w[0], w[1])), t.ink);
+            }
+            for (q, into, d) in geometry::angles(v) {
+                let far = (20.0 / (d / 2.0).to_radians().sin().max(0.1)).clamp(26.0, 64.0);
+                label(at(q.0, q.1) + vec2(into.0, into.1) * far, format!("{d:.0}°"), t.accent);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn apply_shape(s: &mut Stroke, v: &[P]) {

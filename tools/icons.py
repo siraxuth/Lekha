@@ -25,6 +25,7 @@ DOCK_TOP=panel-top DOCK_BOTTOM=panel-bottom DOCK_LEFT=panel-left DOCK_RIGHT=pane
 FILL=paint-bucket DASHED=square-dashed WHOLE=line-squiggle RETURN=corner-down-left BOX=square-dashed SIDEWAYS=gallery-horizontal
 SPLINE=spline CIRCLE=circle SQUARE=square TARGET=crosshair GRID=grid-3x3 EYE=eye EYE_OFF=eye-off REFRESH=refresh-cw
 ARROW_RIGHT=arrow-right TRIANGLE=triangle LEVEL=align-vertical-justify-end SMALLER=a-arrow-down LARGER=a-arrow-up
+COMPASS=drafting-compass GROUP=group UNGROUP=ungroup DIVIDER=separator-vertical
 """.split()
 codes = json.loads((src / "font/codepoints.json").read_text())
 pairs = [n.split("=") for n in names]

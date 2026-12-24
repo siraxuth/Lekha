@@ -1098,7 +1098,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let th = self.s.cfg.lang == Lang::Th;
         let l = move |a: &'static str, b: &'static str| if th { a } else { b };
-        let mut pick = false;
+        let (mut pick, mut arrange) = (false, false);
         let c = &mut self.s.cfg;
         Grid::new("general").num_columns(2).spacing([24.0, 12.0]).show(ui, |ui| {
             ui.label(l("ภาษา", "Language"));
@@ -1127,6 +1127,7 @@ impl App {
                 }
                 ui.add_space(10.0);
                 ui.add(Slider::new(&mut c.dock_size, 0.7..=1.6).step_by(0.05).show_value(false)).on_hover_text(l("ขนาดปุ่ม", "Button size"));
+                arrange = ui.button(l("จัดปุ่ม…", "Arrange…")).clicked();
             });
             ui.end_row();
             ui.label(l("ที่เก็บสมุด", "Notes folder"));
@@ -1150,6 +1151,10 @@ impl App {
         if pick {
             self.pick_library(&ctx);
         }
+        if arrange {
+            self.settings = false;
+            self.dock.edit = true;
+        }
     }
 
     fn settings_pen(&mut self, ui: &mut Ui) {
@@ -1171,7 +1176,14 @@ impl App {
         ui.add(Slider::new(&mut c.stabilize, 0.0..=0.9).text(l("ช่วยให้เส้นนิ่ง", "Stroke stabiliser")).fixed_decimals(2));
         ui.checkbox(&mut c.scratch, l("ขีดฆ่าไปมาหลาย ๆ ที = ลบ", "Scratch back and forth to erase"));
         ui.checkbox(&mut c.level, l("ช่วยให้เขียนตรงบรรทัด", "Keep writing level"));
-        ui.checkbox(&mut c.neat, l("สวยอัตโนมัติ: ตัวหนังสือ ตัวเลข สมการ รูปเรขาคณิต", "Neat writing: words, numbers, formulas, figures"));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(l("จัดให้อัตโนมัติ", "Tidy up by itself"));
+            for (h, n) in [(sys::Help::Nothing, l("ไม่ต้อง", "Nothing")), (sys::Help::Figures, l("เฉพาะเส้นและรูปเรขาคณิต (ทันที)", "Only lines and figures (at once)")), (sys::Help::Everything, l("ตัวหนังสือ สมการ และรูป", "Words, formulas and figures"))] {
+                if ui.selectable_label(c.help() == h, n).clicked() {
+                    c.set_help(h);
+                }
+            }
+        });
         ui.add_enabled_ui(c.neat, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(l("แปลง", "Convert"));
@@ -1263,7 +1275,7 @@ mod tests {
     #[test]
     fn default_shortcuts_parse_and_are_unique() {
         let mut seen = std::collections::HashSet::new();
-        for c in Cmd::ALL {
+        for c in Cmd::ALL.iter().filter(|c| !c.4.is_empty()) {
             let k = parse_key(c.4).unwrap_or_else(|| panic!("{}", c.4));
             assert_eq!(parse_key(&key_text(k.modifiers, k.logical_key)), Some(k), "{}", c.4);
             assert!(seen.insert(c.4), "{} used twice", c.4);

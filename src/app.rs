@@ -215,12 +215,17 @@ commands! {
     ZoomOut "zoom-out" "ซูมออก" "Zoom out" "Ctrl+Minus",
     ZoomFit "zoom-fit" "พอดีหน้าจอ" "Fit page" "Ctrl+0",
     Neat "neat" "สวยอัตโนมัติ เปิด/ปิด" "Neat writing on/off" "Ctrl+Shift+B",
+    Geometry "geometry" "โหมดเรขาคณิต: จัดเส้นและรูปทันที ไม่แปลงตัวหนังสือ" "Geometry mode: exact lines and figures at once, writing untouched" "Ctrl+Shift+G",
     Dark "dark" "สลับโหมดมืด" "Dark mode on/off" "Ctrl+Shift+D",
     Thinner "thinner" "เส้นบางลง" "Thinner" "OpenBracket",
     Thicker "thicker" "เส้นหนาขึ้น" "Thicker" "CloseBracket",
     Record "record" "อัดเสียง" "Record audio" "Ctrl+R",
     Present "present" "โหมดนำเสนอ" "Presentation mode" "F5",
     Fullscreen "fullscreen" "เต็มจอ" "Full screen" "F11",
+    Paper "paper" "เปลี่ยนกระดาษ" "Change paper" "",
+    Print "print" "พิมพ์" "Print" "Ctrl+P",
+    Rename "rename" "เปลี่ยนชื่อสมุด" "Rename notebook" "",
+    Tools "tools" "จัดแถบเครื่องมือ" "Arrange the tool bar" "Ctrl+Shift+T",
     Settings "settings" "ตั้งค่า" "Settings" "Ctrl+Comma",
 }
 
@@ -1040,7 +1045,7 @@ impl App {
     /// Tidy what was just written, once the pen has rested for a moment.
     fn neaten(&mut self, ctx: &Context) {
         let Some(t) = self.open.and_then(|i| self.tabs.get_mut(i)) else { return };
-        let want = self.s.cfg.neat && (self.models.contains(&true) || !self.rec.hand().is_empty());
+        let want = self.s.cfg.help() == sys::Help::Everything && (self.models.contains(&true) || !self.rec.hand().is_empty());
         if want && t.drawing() && !self.warmed {
             // The models take a moment to load; do it while the first word is being written.
             self.warmed = true;
@@ -1255,10 +1260,18 @@ impl App {
                 look::apply(ctx, &self.s.cfg);
             }
             Cmd::Neat => {
-                self.s.cfg.neat = !self.s.cfg.neat;
+                let on = self.s.cfg.help() == sys::Help::Everything;
+                self.s.cfg.set_help(if on { sys::Help::Nothing } else { sys::Help::Everything });
                 self.s.cfg_dirty = true;
                 self.s.toast(if self.s.cfg.neat { self.s.t("เปิดสวยอัตโนมัติ — หยุดเขียนครู่หนึ่งแล้วจะจัดให้", "Neat writing on — pause for a moment and it tidies up") } else { self.s.t("ปิดสวยอัตโนมัติ — เก็บลายมือตามที่เขียน", "Neat writing off — ink stays as you wrote it") });
             }
+            Cmd::Geometry => {
+                let on = self.s.cfg.help() == sys::Help::Figures;
+                self.s.cfg.set_help(if on { sys::Help::Nothing } else { sys::Help::Figures });
+                self.s.cfg_dirty = true;
+                self.s.toast(if on { self.s.t("ปิดโหมดเรขาคณิต", "Geometry mode off") } else { self.s.t("โหมดเรขาคณิต — ยกปากกาแล้วเส้นและรูปตรงทันที ตัวหนังสือคงเดิม", "Geometry mode — lines and figures are exact as you lift the pen, writing stays") });
+            }
+            Cmd::Tools => self.dock.edit = !self.dock.edit,
             Cmd::Save => {
                 self.save_all();
                 self.s.toast(self.s.t("บันทึกแล้ว", "Saved"));
@@ -1349,6 +1362,9 @@ impl App {
                 }
             }
             Cmd::Record => self.toggle_record(),
+            Cmd::Paper => self.template_dlg = Some(NewDlg::default()),
+            Cmd::Rename => self.lib.rename = Some((t.path.clone(), t.title())),
+            Cmd::Print => self.print(ctx),
             Cmd::Present => {
                 self.present = !self.present;
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.present));
@@ -1841,6 +1857,7 @@ impl eframe::App for App {
         self.dialogs(&ctx);
         self.convert_ui(&ctx);
         self.plot_ui(&ctx);
+        self.tools_ui(&ctx);
         self.tune_ui(&ctx);
         self.model_ui(&ctx);
         self.toasts(&ctx);

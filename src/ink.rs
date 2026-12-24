@@ -284,6 +284,12 @@ pub fn bounds(items: &[Arc<Item>]) -> Rect {
     items.iter().fold(Rect::EMPTY, |r, i| r.union(&i.bbox()))
 }
 
+pub fn path_rect(pts: &[Pt]) -> Rect {
+    let mut b = Rect::EMPTY;
+    pts.iter().for_each(|p| b.add(p.x, p.y));
+    b
+}
+
 /// Turn a rough drawing into a clean line, polygon or ellipse.
 pub fn recognize(pts: &[Pt]) -> Option<Vec<(f32, f32)>> {
     if pts.len() < 4 {
