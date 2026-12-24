@@ -1,6 +1,7 @@
 //! The writing surface: camera, tiles, tools and selection of one open notebook.
 
 use crate::{
+    assist,
     app::{Shared, Tool},
     hwr::What,
     icons as ic,
@@ -20,6 +21,8 @@ use std::{
 
 const TILE: i32 = 512;
 const GAP: f32 = 18.0;
+/// How far to scroll past the end before a page is added, in screen points.
+const OVER: f32 = 190.0;
 type P = (f32, f32);
 
 /// One input report in screen coordinates, whatever device it came from.
@@ -102,7 +105,7 @@ enum Act {
     None,
     Pan(Pos2),
     Draw { page: usize, stroke: Stroke, smooth: Smoother, begun: Instant, still: (P, Instant), snapped: bool },
-    Erase { page: usize, last: P, before: Items, hit: bool },
+    Erase { page: usize, last: P, before: Items, hit: bool, path: Vec<P> },
     Lasso { page: usize, pts: Vec<P> },
     Tape { page: usize, a: P, b: P },
     Select,
@@ -142,6 +145,78 @@ pub struct Tab {
     act: Act,
     laser: Vec<Vec<(Pos2, Instant)>>,
     view: Rect,
+    /// Strokes written since the last tidy-up, with their page.
+    pending: Vec<(Id, Id)>,
+    pen_up: Instant,
+    /// The line being written on.
+    guide: Option<Guide>,
+    /// Latest plain strokes, for spotting repeated strikes.
+    quick: Vec<(Id, Arc<Item>, Instant)>,
+    /// How far someone has scrolled on past the last page, in screen points.
+    over: f32,
+    over_at: Instant,
+    over_done: bool,
+    /// Size of the neat text placed last on this page.
+    last_size: Option<(Id, f32)>,
+    night: bool,
+}
+
+/// Level of the line of writing in progress.
+#[derive(Clone, Copy)]
+struct Guide {
+    page: Id,
+    x0: f32,
+    y: f32,
+    letter: f32,
+}
+
+/// One line of ink to be read, and what it will replace.
+pub struct Row {
+    ids: Vec<Id>,
+    ink: Vec<Arc<Item>>,
+    base: f32,
+    letter: f32,
+    stacked: bool,
+    /// Where the result starts, when it continues an earlier one.
+    at: Option<P>,
+    before: Option<Kind>,
+}
+pub struct NeatJob {
+    pub page: Id,
+    pub rows: Vec<Row>,
+    pub size: Option<f32>,
+}
+pub struct NeatLine {
+    ids: Vec<Id>,
+    area: model::Rect,
+    new: Arc<Item>,
+}
+
+impl Row {
+    pub fn read(&self, rec: &crate::hwr::Recognizer, have: [bool; 2], font: &str, size: Option<f32>) -> Option<NeatLine> {
+        use crate::hwr::Seen;
+        let seen = rec.guess(&self.ink, self.stacked, have).unwrap_or_else(|e| {
+            log::warn!("reading: {e}");
+            Seen::Unsure
+        });
+        let color = self.ink.iter().find_map(|i| if let Kind::Stroke(s) = &i.kind { Some(s.color) } else { None })?;
+        let like = match &self.before {
+            Some(Kind::Text(t)) => Some(t.size),
+            _ => size,
+        };
+        let mut new = match seen {
+            Seen::Unsure => return None,
+            Seen::Text(s) => crate::hwr::neat(&s, &self.ink, self.letter, self.base, like, font, color),
+            Seen::Math(s) => crate::hwr::place(What::Math, &s, &self.ink, font, color).pop()?,
+        };
+        let i = Arc::make_mut(&mut new);
+        if let Some((x, _)) = self.at {
+            let d = x - i.bbox().x0;
+            i.transform([0.0; 2], 1.0, 1.0, 0.0, [d, 0.0]);
+        }
+        i.ink = self.ink.iter().filter_map(|i| if let Kind::Stroke(s) = &i.kind { Some(s.clone()) } else { None }).collect();
+        Some(NeatLine { ids: self.ids.clone(), area: assist::path_bounds(&self.ink), new })
+    }
 }
 
 pub fn color_image(pm: &vello_cpu::Pixmap) -> ColorImage {
@@ -181,6 +256,15 @@ impl Tab {
             act: Act::None,
             laser: vec![],
             view: Rect::NOTHING,
+            pending: vec![],
+            pen_up: Instant::now(),
+            guide: None,
+            quick: vec![],
+            over: 0.0,
+            over_at: Instant::now(),
+            over_done: false,
+            last_size: None,
+            night: false,
         }
     }
 
@@ -224,7 +308,9 @@ impl Tab {
             .iter()
             .map(|p| {
                 let [w, h] = p.size;
-                let o = if horizontal { pos2(at, -h / 2.0) } else { pos2(-w / 2.0, at) };
+                // An endless page grows to the right and down; its corner must stay put.
+                let (cw, ch) = if p.endless { (A4[0], A4[1]) } else { (w, h) };
+                let o = if horizontal { pos2(at, -ch / 2.0) } else { pos2(-cw / 2.0, at) };
                 at += GAP + if horizontal { w } else { h };
                 o
             })
@@ -267,7 +353,7 @@ impl Tab {
     }
 
     fn fit_zoom(&self, horizontal: bool) -> f32 {
-        let [w, h] = self.nb.pages.get(self.cur).map_or(A4, |p| p.size);
+        let [w, h] = self.nb.pages.get(self.cur).map_or(A4, |p| if p.endless { A4 } else { p.size });
         let across = (self.view.width() - 48.0) / w;
         let z = if horizontal { across.min((self.view.height() - 32.0) / h) } else { across.min(1.7) };
         z.clamp(0.15, 12.0)
@@ -314,6 +400,28 @@ impl Tab {
 
     pub fn selected(&self) -> Vec<Arc<Item>> {
         self.sel.as_ref().map_or(vec![], |s| self.pick(s.page, &s.ids))
+    }
+
+    /// Bring back the handwriting that a neat text or formula was made from.
+    pub fn unneat(&mut self) {
+        let Some(s) = &self.sel else { return };
+        let (page, ids) = (s.page, s.ids.clone());
+        let mut back = HashSet::new();
+        let v = self.nb.pages[page]
+            .items()
+            .iter()
+            .flat_map(|i| {
+                if !ids.contains(&i.id) || i.ink.is_empty() {
+                    return vec![i.clone()];
+                }
+                let v: Vec<_> = i.ink.iter().map(|s| Item::new(Kind::Stroke(s.clone()))).collect();
+                back.extend(v.iter().map(|i| i.id));
+                v
+            })
+            .collect();
+        self.drop_selection();
+        self.put(page, v);
+        self.select(page, back);
     }
 
     pub fn drop_selection(&mut self) {
@@ -518,7 +626,7 @@ impl Tab {
                 if v[k].kind == Kind::Text(e.text.clone()) {
                     return;
                 }
-                v[k] = Arc::new(Item { id: v[k].id, kind: Kind::Text(e.text) });
+                v[k] = Arc::new(Item { id: v[k].id, ink: vec![], kind: Kind::Text(e.text) });
             }
             None if empty => return,
             None => v.push(Item::new(Kind::Text(e.text))),
@@ -550,8 +658,19 @@ impl Tab {
                 vec2(0.0, lay[i].y + half.y - 12.0 / self.zoom)
             };
         }
+        if self.night != s.night {
+            self.night = s.night;
+            self.tiles = Tiles::default();
+        }
+        let (cam, zoom) = (self.cam, self.zoom);
         self.navigate(&ctx, &resp, s);
+        let panned = self.cam - cam;
+        self.stretch(&lay);
+        let want = self.cam;
         self.clamp(&lay, horizontal);
+        if zoom == self.zoom {
+            self.overscroll(&ctx, want - self.cam, panned, s);
+        }
 
         // Whatever is nearest the centre is the current page.
         let mid = self.cam.to_pos2();
@@ -582,7 +701,9 @@ impl Tab {
         painter.rect_filled(rect, 0.0, t.desk);
         self.collect(&ctx);
         self.draw_pages(&ctx, &painter, &lay, &visible, s, ppp, &t);
+        self.draw_guide(&painter, &lay, s, &t);
         self.draw_live(&painter, &lay);
+        self.draw_overscroll(&painter, s, &t);
         self.selection_ui(ui, &painter, &lay, s, &t);
         self.editor_ui(ui, &lay);
         self.cursor(&ctx, &resp, &painter, s, &t);
@@ -712,6 +833,9 @@ impl Tab {
             if look::entry(ui, ic::ARROW_DOWN, s.t("ส่งไปหลังสุด", "Send to back")) {
                 self.restack(false);
             }
+            if self.selected().iter().any(|i| !i.ink.is_empty()) && look::entry(ui, ic::ARROW_COUNTER_CLOCKWISE, s.t("กลับเป็นลายมือเดิม", "Back to my handwriting")) {
+                self.unneat();
+            }
             if look::entry(ui, ic::SCRIBBLE_LOOP, s.t("เกลาเส้นให้เรียบ", "Smooth ink")) {
                 self.map_selection(smooth_item);
             }
@@ -782,7 +906,7 @@ impl Tab {
             }
             Tool::Eraser => {
                 let before = self.nb.pages[page].items.clone().unwrap_or_default();
-                self.act = Act::Erase { page, last: at, before, hit: false };
+                self.act = Act::Erase { page, last: at, before, hit: false, path: vec![at, at] };
                 self.erase(page, at, at, s);
             }
             Tool::Lasso => {
@@ -864,8 +988,9 @@ impl Tab {
                     stroke.pts.push(p);
                 }
             }
-            Act::Erase { last, .. } => {
+            Act::Erase { last, path, .. } => {
                 let from = std::mem::replace(last, at);
+                path.push(at);
                 self.erase(page, from, at, s);
             }
             Act::Lasso { pts, .. } => {
@@ -926,7 +1051,7 @@ impl Tab {
                     }
                 }
                 let it = Item::new(Kind::Stroke(stroke));
-                self.add(page, vec![it]);
+                self.written(page, it, s);
             }
             Act::Erase { page, before, hit, .. } => {
                 if hit {
@@ -1021,7 +1146,35 @@ impl Tab {
         let mut hit = false;
         for i in items {
             let Kind::Stroke(st) = &i.kind else {
-                out.push(i.clone());
+                // Typeset writing can be rubbed out too: a formula at once, text letter by letter.
+                let over = |x: f32, y: f32, d: f32| ink::seg_dist2((x, y), a, b) <= (r + d).powi(2);
+                match &i.kind {
+                    Kind::Math(m) if !s.erase_hl_only => {
+                        let q = i.bbox();
+                        let c = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+                        if q.contains(c.0, c.1) || over((q.x0 + q.x1) / 2.0, (q.y0 + q.y1) / 2.0, m.size * 0.2) { hit = true } else { out.push(i.clone()) }
+                    }
+                    Kind::Text(_) if !s.erase_hl_only && i.bbox().grow(r).hits(&model::Rect::new(a.0, a.1, b.0, b.1)) => {
+                        // Always judged against the text as it was when the pen came down,
+                        // so letters sliding together do not run into the eraser.
+                        let Act::Erase { before, path, .. } = &self.act else { out.push(i.clone()); continue };
+                        let Some(old) = before.iter().find(|x| x.id == i.id) else { out.push(i.clone()); continue };
+                        let Kind::Text(t) = &old.kind else { continue };
+                        let near = |x: f32, y: f32| {
+                            let d = (r + t.size * 0.12).powi(2);
+                            path.windows(2).any(|w| ink::seg_dist2((x, y), w[0], w[1]) <= d) || over(x, y, t.size * 0.12)
+                        };
+                        match assist::strike_letters(t, near) {
+                            None => out.push(i.clone()),
+                            Some(n) if n.trim().is_empty() => hit = true,
+                            Some(n) => {
+                                hit = true;
+                                out.push(Arc::new(Item { id: i.id, ink: vec![], kind: Kind::Text(Text { text: n, ..t.clone() }) }));
+                            }
+                        }
+                    }
+                    _ => out.push(i.clone()),
+                }
                 continue;
             };
             let near = st.pts.iter().any(|p| sweep.contains(p.x, p.y)) || st.brush == Brush::Shape || st.pts.len() < 12;
@@ -1045,6 +1198,386 @@ impl Tab {
                 *hit = true;
             }
         }
+    }
+
+    // ------------------------------------------------------------ help while writing
+
+    fn dark(&self, page: usize) -> bool {
+        self.nb.pages.get(page).is_some_and(|p| crate::render::page_dark(&p.bg, self.night))
+    }
+
+    /// For scripted checks: a stroke that did not come through the tablet.
+    pub fn write_as_pen(&mut self, it: Arc<Item>, s: &Shared) {
+        self.written(self.cur, it, s);
+    }
+
+    pub fn drawing(&self) -> bool {
+        matches!(self.act, Act::Draw { .. })
+    }
+
+    /// Something was written and has not been tidied yet.
+    pub fn waiting(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// A finished stroke: ink, or a scratch that takes ink away.
+    fn written(&mut self, page: usize, it: Arc<Item>, s: &Shared) {
+        self.pen_up = Instant::now();
+        let id = self.nb.pages[page].id;
+        let Kind::Stroke(st) = &it.kind else { return };
+        let inks = matches!(st.brush, Brush::Fountain | Brush::Ball | Brush::Brush | Brush::Pencil);
+        if inks && s.cfg.scratch {
+            if let Some(x) = assist::scratch(&st.pts, self.nb.pages[page].items()) {
+                self.strike(page, x);
+                return;
+            }
+            // Only strokes made in quick succession count as repeated strikes.
+            self.quick.retain(|q| q.0 == id && q.2.elapsed() < Duration::from_millis(2600));
+            self.quick.push((id, it.clone(), Instant::now()));
+            let v: Vec<_> = self.quick.iter().map(|q| q.1.clone()).collect();
+            if let Some(x) = assist::strikes(&v, self.nb.pages[page].items()) {
+                self.quick.clear();
+                self.strike(page, x);
+                return;
+            }
+        }
+        let iid = it.id;
+        self.add(page, vec![it]);
+        if inks {
+            self.pending.push((id, iid));
+            if s.cfg.level {
+                self.watch_line(page);
+            }
+        }
+    }
+
+    fn strike(&mut self, page: usize, x: assist::Scratch) {
+        let v = self.nb.pages[page]
+            .items()
+            .iter()
+            .filter(|i| !x.gone.contains(&i.id))
+            .map(|i| match (x.letters.iter().find(|l| l.0 == i.id), &i.kind) {
+                (Some(l), Kind::Text(t)) => Arc::new(Item { id: i.id, ink: vec![], kind: Kind::Text(Text { text: l.1.clone(), ..t.clone() }) }),
+                _ => i.clone(),
+            })
+            .collect();
+        self.pending.retain(|p| !x.gone.contains(&p.1));
+        self.fresh.retain(|f| !x.gone.contains(&f.0));
+        self.put(page, v);
+    }
+
+    /// The nearest printed line, and the space between lines.
+    fn rule(&self, page: usize, y: f32) -> Option<(f32, f32)> {
+        let Background::Paper { kind, .. } = &self.nb.pages[page].bg else { return None };
+        let (top, gap) = assist::printed(*kind)?;
+        Some((top + ((y - top) / gap).round().max(0.0) * gap, gap))
+    }
+
+    /// Show the level of the line as soon as its first letters are there.
+    fn watch_line(&mut self, page: usize) {
+        let id = self.nb.pages[page].id;
+        let ids: HashSet<Id> = self.pending.iter().filter(|p| p.0 == id).map(|p| p.1).collect();
+        // Drawings do not stand on a line.
+        let v: Vec<_> = self.pick(page, &ids).into_iter().filter(|i| { let b = assist::path_box(i); b.w().max(b.h()) < 90.0 }).collect();
+        let Some(last) = v.last() else { return };
+        let h = assist::letter(&v);
+        let b = assist::path_box(last);
+        if let Some(g) = self.guide
+            && g.page == id
+            && (b.y1 - g.y).abs() < 1.5 * g.letter
+            && b.x0 > g.x0 - 3.0 * g.letter
+        {
+            return;
+        }
+        // A new line: judge it from the strokes near the latest one.
+        let near: Vec<_> = v.iter().filter(|i| (assist::path_box(i).y1 - b.y1).abs() < 1.2 * h).cloned().collect();
+        if near.len() < 2 {
+            self.guide = None;
+            return;
+        }
+        if let Some(l) = assist::baseline(&near, h) {
+            let y = self.target(page, &l, h);
+            self.guide = Some(Guide { page: id, x0: l.x0, y, letter: h });
+        }
+    }
+
+    /// The level a new line should have: the printed one if there is one, else where it began.
+    fn target(&self, page: usize, l: &assist::Base, letter: f32) -> f32 {
+        let y = l.y(l.x0);
+        match self.rule(page, y) {
+            // Writing much smaller than the ruling is left where it is.
+            Some((r, gap)) if (r - y).abs() <= 0.51 * gap && letter > 0.25 * gap => r,
+            _ => y,
+        }
+    }
+
+    /// Called every frame. After a pause, level and clean what was written and say what to read.
+    pub fn rest(&mut self, ctx: &Context, s: &Shared) -> Option<NeatJob> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        if !s.cfg.level && !s.cfg.neat {
+            self.pending.clear();
+            return None;
+        }
+        let wait = Duration::from_secs_f32(s.cfg.neat_after.clamp(0.4, 5.0));
+        let calm = matches!(self.act, Act::None) && self.edit.is_none() && self.sel.is_none();
+        if !calm || self.pen_up.elapsed() < wait {
+            ctx.request_repaint_after(wait.saturating_sub(self.pen_up.elapsed()).max(Duration::from_millis(40)));
+            return None;
+        }
+        let id = self.pending[0].0;
+        let ids: HashSet<Id> = self.pending.iter().filter(|p| p.0 == id).map(|p| p.1).collect();
+        self.pending.retain(|p| p.0 != id);
+        let page = self.nb.pages.iter().position(|p| p.id == id && p.items.is_some())?;
+        let ink = self.pick(page, &ids);
+        if ink.is_empty() {
+            return None;
+        }
+        let mut swap: HashMap<Id, Arc<Item>> = HashMap::new();
+        // Writing close by tells how large letters are here.
+        let around = assist::path_bounds(&ink).grow(120.0);
+        let near: Vec<_> = self.nb.pages[page].items().iter().filter(|i| i.bbox().hits(&around)).flat_map(|i| {
+            if i.ink.is_empty() { vec![i.clone()] } else { i.ink.iter().map(|s| Item::new(Kind::Stroke(s.clone()))).collect() }
+        }).filter(|i| matches!(&i.kind, Kind::Stroke(s) if !matches!(s.brush, Brush::Shape | Brush::Highlighter))).collect();
+        let small: Vec<_> = near.iter().filter(|i| { let b = assist::path_box(i); b.w().max(b.h()) < 60.0 }).cloned().collect();
+        let h = if small.is_empty() { 18.0 } else { assist::letter(&small) };
+
+        // Drawings first.
+        let mut rest = vec![];
+        if s.cfg.neat {
+            let mut lines: Vec<(Id, [P; 2])> = vec![];
+            for i in &ink {
+                let Kind::Stroke(st) = &i.kind else { continue };
+                let b = assist::path_box(i);
+                // The bar of a fraction or a root belongs to its formula.
+                let bar = b.h() < 0.2 * b.w() && small.iter().filter(|o| o.id != i.id).any(|o| {
+                    let r = assist::path_box(o);
+                    r.x1 > b.x0 && r.x0 < b.x1 && r.y0 > b.y0 - h * 0.3 && r.y0 < b.y1 + 1.3 * h
+                });
+                match assist::figure(st, h).filter(|_| !bar) {
+                    Some(v) if v.len() == 2 => lines.push((i.id, [v[0], v[1]])),
+                    Some(v) => {
+                        let mut c = (**i).clone();
+                        if let Kind::Stroke(st) = &mut c.kind {
+                            c.ink = vec![st.clone()];
+                            apply_shape(st, &v);
+                        }
+                        swap.insert(i.id, Arc::new(c));
+                    }
+                    None => rest.push(i.clone()),
+                }
+            }
+            let fixed: Vec<[P; 2]> = self.nb.pages[page].items().iter().filter_map(|i| match &i.kind {
+                Kind::Stroke(s) if s.brush == Brush::Shape && s.pts.len() == 2 && !ids.contains(&i.id) => Some([(s.pts[0].x, s.pts[0].y), (s.pts[1].x, s.pts[1].y)]),
+                _ => None,
+            }).collect();
+            let mut ends: Vec<[P; 2]> = lines.iter().map(|l| l.1).collect();
+            assist::join_ends(&mut ends, &fixed, (0.9 * h).max(12.0));
+            for ((id, _), e) in lines.iter().zip(&ends) {
+                if let Some(i) = ink.iter().find(|i| i.id == *id) {
+                    let mut c = (**i).clone();
+                    if let Kind::Stroke(st) = &mut c.kind {
+                        c.ink = vec![st.clone()];
+                        apply_shape(st, e);
+                    }
+                    swap.insert(*id, Arc::new(c));
+                }
+            }
+        } else {
+            rest = ink.clone();
+        }
+
+        let mut rows = vec![];
+        for r in assist::rows(&rest) {
+            let lh = if r.len() > 2 { assist::letter(&r) } else { h };
+            let flat = assist::stacked(&r, lh);
+            let mut r = r;
+            let mut base = assist::path_bounds(&r).y1;
+            if !flat && let Some(b) = assist::baseline(&r, lh) {
+                let g = self.guide.filter(|g| g.page == id && (b.y((b.x0 + b.x1) / 2.0) - g.y).abs() < (1.0 + 0.1 * (b.x1 - b.x0) / lh).min(2.2) * lh);
+                base = b.y(b.x0);
+                if s.cfg.level {
+                    base = g.map_or_else(|| self.target(page, &b, lh), |g| g.y);
+                    r = assist::level(&r, &b, lh, base);
+                    self.guide = Some(Guide { page: id, x0: g.map_or(b.x0, |g| g.x0.min(b.x0)), y: base, letter: lh });
+                }
+            }
+            let r: Vec<_> = r.iter().map(|i| {
+                let Kind::Stroke(st) = &i.kind else { return i.clone() };
+                Arc::new(Item { id: i.id, ink: vec![], kind: Kind::Stroke(assist::soften(st)) })
+            }).collect();
+            swap.extend(r.iter().map(|i| (i.id, i.clone())));
+            rows.push((r, base, lh, flat));
+        }
+        let v: Vec<_> = self.nb.pages[page].items().iter().map(|i| swap.get(&i.id).unwrap_or(i).clone()).collect();
+        self.put(page, v);
+        // Keep the ink on screen while its tiles are drawn anew.
+        let rev = self.nb.pages[page].rev;
+        self.fresh.extend(swap.into_values().map(|i| (id, rev, i)));
+
+        let size = self.last_size.filter(|l| l.0 == id).map(|l| l.1);
+        let rows = rows.into_iter().map(|(r, base, lh, flat)| self.join_row(page, r, base, lh, flat)).collect();
+        Some(NeatJob { page: id, rows, size })
+    }
+
+    /// If this ink continues a word or formula that was already made neat, read both together.
+    fn join_row(&self, page: usize, ink: Vec<Arc<Item>>, base: f32, letter: f32, stacked: bool) -> Row {
+        let b = assist::path_bounds(&ink);
+        let mut row = Row { ids: ink.iter().map(|i| i.id).collect(), ink, base, letter, stacked, at: None, before: None };
+        let hit = self.nb.pages[page].items().iter().filter(|i| !i.ink.is_empty()).find_map(|i| {
+            let (r, line, reach) = match &i.kind {
+                Kind::Text(t) => {
+                    let l = text::layout(t);
+                    let [x0, x1, y] = *l.lines.first()?;
+                    let y = t.pos[1] + y;
+                    (model::Rect::new(t.pos[0] + x0, y - 0.9 * t.size, t.pos[0] + x1, y + 0.3 * t.size), Some(y), 1.1)
+                }
+                Kind::Math(_) => (i.bbox(), None, 2.2),
+                _ => return None,
+            };
+            let level = b.y0 < r.y1 && b.y1 > r.y0 && line.is_none_or(|y| (y - base).abs() < 0.8 * letter || b.h() < 0.7 * letter);
+            (level && b.x0 > r.x0 - 0.5 * letter && b.x0 < r.x1 + reach * letter).then_some((i, r, line))
+        });
+        let Some((i, r, line)) = hit else { return row };
+        let old: Vec<_> = i.ink.iter().map(|s| Item::new(Kind::Stroke(s.clone()))).collect();
+        let o = assist::path_bounds(&old);
+        // The old ink and its neat form differ a little in width: carry the new strokes over accordingly.
+        let dx = |x: f32| if x > r.x1 { o.x1 - r.x1 } else { o.x0 + (x - r.x0) / r.w().max(1.0) * o.w() - x };
+        let whole = dx((b.x0 + b.x1) / 2.0);
+        let dy = if line.is_some() { 0.0 } else { (o.y0 + o.y1 - r.y0 - r.y1) / 2.0 };
+        let mut all = old;
+        all.extend(row.ink.iter().map(|i| {
+            let mut c = (**i).clone();
+            c.transform([0.0; 2], 1.0, 1.0, 0.0, [whole, dy]);
+            Arc::new(c)
+        }));
+        row.ids.push(i.id);
+        row.letter = assist::letter(&all);
+        row.stacked = assist::stacked(&all, row.letter);
+        row.base = line.unwrap_or(base);
+        row.at = Some((r.x0, r.y0));
+        row.before = Some(i.kind.clone());
+        row.ink = all;
+        row
+    }
+
+    /// Put finished readings on the page, unless the writer has moved on in the same place.
+    pub fn neat_done(&mut self, page: Id, lines: Vec<NeatLine>) {
+        let Some(k) = self.nb.pages.iter().position(|p| p.id == page && p.items.is_some()) else { return };
+        for l in lines {
+            let have: HashSet<Id> = self.nb.pages[k].items().iter().map(|i| i.id).collect();
+            if !l.ids.iter().all(|i| have.contains(i)) {
+                continue; // undone or erased meanwhile
+            }
+            let near = l.area.grow(l.area.h().min(40.0) * 0.5);
+            let more = self.pending.iter().any(|p| p.0 == page && self.nb.pages[k].items().iter().any(|i| i.id == p.1 && assist::path_box(i).hits(&near)));
+            let live = match &self.act {
+                Act::Draw { page, stroke, .. } => *page == k && stroke.pts.iter().any(|p| near.contains(p.x, p.y)),
+                Act::None => false,
+                _ => true,
+            };
+            if more || live || self.sel.is_some() {
+                // Read it again together with what is being added.
+                self.pending.extend(l.ids.iter().filter(|i| self.nb.pages[k].items().iter().any(|x| x.id == **i && matches!(x.kind, Kind::Stroke(_)))).map(|i| (page, *i)));
+                continue;
+            }
+            if let Kind::Text(t) = &l.new.kind {
+                self.last_size = Some((page, t.size));
+            }
+            let mut v: Vec<_> = self.nb.pages[k].items().iter().filter(|i| !l.ids.contains(&i.id)).cloned().collect();
+            v.push(l.new);
+            let (rev, before) = (self.nb.pages[k].rev, self.nb.pages[k].items.clone().unwrap_or_default());
+            self.hist.amend_items(&mut self.nb, k, v);
+            self.carry_items(k, rev, &before);
+            self.to_index.insert(page);
+            self.touch();
+        }
+    }
+
+    fn draw_guide(&self, painter: &Painter, lay: &[Pos2], s: &Shared, t: &look::Theme) {
+        let Some(g) = self.guide.filter(|_| s.cfg.level && matches!(s.tool, Tool::Pen | Tool::Pencil)) else { return };
+        let since = self.pen_up.elapsed().as_secs_f32();
+        if since > 8.0 && !self.drawing() {
+            return;
+        }
+        let Some(i) = self.nb.pages.iter().position(|p| p.id == g.page) else { return };
+        let o = self.to_screen(lay[i]);
+        let right = (self.nb.pages[i].size[0] - 12.0).min(g.x0 + 2000.0);
+        let y = o.y + (g.y + 0.06 * g.letter) * self.zoom;
+        let line = [pos2(o.x + (g.x0 - 0.8 * g.letter).max(4.0) * self.zoom, y), pos2(o.x + right * self.zoom, y)];
+        painter.with_clip_rect(self.view).extend(Shape::dashed_line(&line, Stroke2::new(1.2, t.accent.gamma_multiply(0.5)), 5.0, 6.0));
+        painter.ctx().request_repaint_after(Duration::from_secs_f32((8.1 - since).max(0.1)));
+    }
+
+    // ------------------------------------------------------------ endless and extra pages
+
+    /// Let an endless page reach past what is written and what is on screen.
+    fn stretch(&mut self, lay: &[Pos2]) {
+        let i = self.cur;
+        let end = self.to_doc(self.view.right_bottom()) - lay.get(i).copied().unwrap_or_default();
+        let Some(p) = self.nb.pages.get_mut(i).filter(|p| p.endless) else { return };
+        let [cx, cy] = if p.items.is_some() { p.content_end() } else { [0.0; 2] };
+        for (k, need) in [(0, end.x.max(cx)), (1, end.y.max(cy))] {
+            // Grow in steps, so the layout does not change with every scroll event.
+            if need + 300.0 > p.size[k] {
+                p.size[k] = (((need + 300.0) / 800.0).ceil() * 800.0).clamp(800.0, 60_000.0);
+            }
+        }
+    }
+
+    fn overscroll(&mut self, ctx: &Context, past: Vec2, moved: Vec2, s: &Shared) {
+        let h = s.cfg.horizontal;
+        let (past, moved) = if h { (past.x, moved.x) } else { (past.y, moved.y) };
+        let last = self.nb.pages.last().is_some_and(|p| !p.endless) && s.cfg.scroll_adds;
+        if past > 0.0 && moved > 0.0 && last {
+            self.over_at = Instant::now();
+            if !self.over_done {
+                self.over += past * self.zoom;
+            }
+        } else if moved < 0.0 {
+            self.over = 0.0;
+        }
+        let idle = self.over_at.elapsed();
+        if self.over_done {
+            // One page for one push: wheel and touchpad have to come to rest in between.
+            if idle > Duration::from_millis(350) {
+                self.over_done = false;
+            }
+            return;
+        }
+        if self.over <= 0.0 {
+            return;
+        }
+        if idle > Duration::from_millis(900) {
+            self.over = 0.0;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+        if self.over >= OVER {
+            self.over = 0.0;
+            self.over_done = true;
+            self.hist.edit_pages(&mut self.nb, |n| n.pages.push(n.blank()));
+            self.pages_changed();
+            let n = self.nb.pages.len() - 1;
+            self.goto = Some(n);
+        }
+    }
+
+    fn draw_overscroll(&self, painter: &Painter, s: &Shared, t: &look::Theme) {
+        if self.over < 12.0 {
+            return;
+        }
+        let k = (self.over / OVER).min(1.0);
+        let c = if s.cfg.horizontal { self.view.right_center() - vec2(150.0, 0.0) } else { self.view.center_bottom() - vec2(0.0, 58.0) };
+        let r = Rect::from_center_size(c, vec2(270.0, 56.0));
+        painter.rect(r, 28.0, t.card, Stroke2::new(1.0, t.line), StrokeKind::Outside);
+        let at = r.left_center() + vec2(30.0, 0.0);
+        painter.circle_stroke(at, 16.0, Stroke2::new(3.0, t.line));
+        let arc: Vec<Pos2> = (0..=40).map(|i| i as f32 / 40.0 * k * std::f32::consts::TAU).map(|a| at + vec2(a.sin(), -a.cos()) * 16.0).collect();
+        painter.line(arc, Stroke2::new(3.5, t.accent));
+        painter.text(at, Align2::CENTER_CENTER, ic::PLUS, FontId::proportional(16.0), t.accent);
+        painter.text(r.left_center() + vec2(58.0, 0.0), Align2::LEFT_CENTER, s.t("เลื่อนต่อเพื่อเพิ่มหน้าใหม่", "Keep scrolling to add a page"), FontId::proportional(15.0), t.ink);
     }
 
     // ------------------------------------------------------------ drawing
@@ -1111,7 +1644,7 @@ impl Tab {
             let sh = Shadow { offset: [0, 2], blur: 12, spread: 0, color: Color32::from_black_alpha(if t.dark { 90 } else { 38 }) };
             painter.add(sh.as_shape(r, 2.0));
             painter.rect_filled(r, 0.0, match &p.bg {
-                Background::Paper { color, .. } => c32(*color),
+                Background::Paper { color, .. } => c32(if s.night { crate::render::night_paper(*color) } else { *color }),
                 _ => Color32::WHITE,
             });
             if p.items.is_none() {
@@ -1130,7 +1663,11 @@ impl Tab {
                 if !vis.is_positive() {
                     continue;
                 }
-                let (pw, ph) = ((p.size[0] * scale).ceil() as i32, (p.size[1] * scale).ceil() as i32);
+                let (mut pw, mut ph) = ((p.size[0] * scale).ceil() as i32, (p.size[1] * scale).ceil() as i32);
+                if p.endless {
+                    // Whole tiles, so they stay valid when the page grows.
+                    (pw, ph) = ((pw + TILE - 1) / TILE * TILE, (ph + TILE - 1) / TILE * TILE);
+                }
                 let cell = |v: f32, n: i32| ((v / step).floor() as i32).clamp(0, (n - 1) / TILE);
                 for y in cell(vis.top() - o.y, ph)..=cell(vis.bottom() - o.y, ph) {
                     for x in cell(vis.left() - o.x, pw)..=cell(vis.right() - o.x, pw) {
@@ -1163,7 +1700,17 @@ impl Tab {
         });
         for (i, key, stamp, w, h) in todo {
             self.tiles.pending.insert(key, stamp);
-            let mut sc = Scene::of(&self.nb.pages[i], &self.assets);
+            let p = &self.nb.pages[i];
+            let mut sc = Scene::of(p, &self.assets);
+            sc.night = s.night;
+            if p.endless {
+                sc.size = [1e6, 1e6];
+                if let Some(Background::Paper { kind, .. }) = &mut sc.bg
+                    && !kind.endless()
+                {
+                    *kind = model::Paper::Ruled;
+                }
+            }
             sc.hide = if self.replay_hide.is_empty() { self.hide.clone() } else { self.replay_hide.clone() };
             let (tx, wanted, ctx) = (self.tiles.tx.clone(), self.tiles.wanted.clone(), ctx.clone());
             s.pool.run(move || {
@@ -1201,7 +1748,7 @@ impl Tab {
             });
             if stale && let Kind::Stroke(st) = &it.kind {
                 let o = self.origin(lay[i], ppp);
-                mesh(painter, st, o, self.zoom);
+                mesh(painter, st, o, self.zoom, self.dark(i));
             }
             stale
         });
@@ -1216,7 +1763,7 @@ impl Tab {
         let ppp = painter.ctx().pixels_per_point();
         let t = look::theme(painter.ctx());
         match &self.act {
-            Act::Draw { page, stroke, .. } => mesh(painter, stroke, self.origin(lay[*page], ppp), self.zoom),
+            Act::Draw { page, stroke, .. } => mesh(painter, stroke, self.origin(lay[*page], ppp), self.zoom, self.dark(*page)),
             Act::Lasso { page, pts } => {
                 let o = self.to_screen(lay[*page]);
                 let mut v: Vec<Pos2> = pts.iter().map(|p| o + vec2(p.0, p.1) * self.zoom).collect();
@@ -1275,7 +1822,10 @@ impl Tab {
                         return; // the compositor already shows a crosshair at the nib
                     }
                     ctx.set_cursor_icon(CursorIcon::None);
-                    let pr = s.preset(s.tool);
+                    let mut pr = s.preset(s.tool);
+                    if s.tool != Tool::Highlighter {
+                        pr.color = crate::render::ink_on(pr.color, self.dark(self.hover.map_or(self.cur, |h| h.0)));
+                    }
                     let r = (pr.width * self.zoom / 2.0).clamp(1.6, 40.0);
                     let c = Color32::from_rgb(pr.color[0], pr.color[1], pr.color[2]);
                     let halo = if crate::render::is_dark(pr.color) { Color32::from_white_alpha(150) } else { Color32::from_black_alpha(70) };
@@ -1300,7 +1850,7 @@ impl Tab {
             if x.tex.is_none() {
                 let k = (self.zoom * ppp).min(2048.0 / r.w().max(r.h()).max(1.0));
                 let mut sc = Scene::of(&self.nb.pages[page], &self.assets);
-                sc.dark = matches!(sc.bg, Some(Background::Paper { color, .. }) if crate::render::is_dark(color));
+                sc.dark = self.dark(page);
                 sc.bg = None;
                 sc.items = Arc::new(self.selected());
                 let g = r.grow(4.0);
@@ -1357,11 +1907,11 @@ impl Tab {
         }
         // Floating actions, kept inside the view.
         let inks = self.selected().iter().any(|i| matches!(i.kind, Kind::Stroke(_)));
-        let mut y = b.top() - 74.0;
+        let mut y = b.top() - 82.0;
         if y < self.view.top() + 6.0 {
             y = (b.bottom() + 14.0).min(self.view.bottom() - 52.0);
         }
-        let x0 = (b.center().x - 210.0).clamp(self.view.left() + 6.0, (self.view.right() - 430.0).max(self.view.left() + 6.0));
+        let x0 = (b.center().x - 250.0).clamp(self.view.left() + 6.0, (self.view.right() - 540.0).max(self.view.left() + 6.0));
         Area::new(ui.scope_id().with("selbar")).order(Order::Middle).fixed_pos(pos2(x0, y)).show(&ctx, |ui| {
             Frame::popup(ui.style()).inner_margin(4).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1374,6 +1924,9 @@ impl Tab {
                             s.asks.push(Ask::Convert(What::Math));
                         }
                         look::sep(ui);
+                    }
+                    if self.selected().iter().any(|i| !i.ink.is_empty()) && look::tool(ui, ic::ARROW_COUNTER_CLOCKWISE, false, s.t("กลับเป็นลายมือเดิม", "Back to my handwriting")).clicked() {
+                        self.unneat();
                     }
                     if look::tool(ui, ic::COPY, false, s.t("คัดลอก", "Copy")).clicked() {
                         self.copy(s);
@@ -1405,6 +1958,7 @@ impl Tab {
         let Some(e) = &self.edit else { return };
         let o = self.to_screen(lay[e.page]);
         let t = look::theme(ui.ctx());
+        let dark = self.dark(e.page);
         let Some(e) = &mut self.edit else { return };
         let at = o + vec2(e.text.pos[0], e.text.pos[1]) * zoom;
         let h = text::layout(&e.text).height.max(e.text.size * 1.5);
@@ -1415,7 +1969,7 @@ impl Tab {
         }
         p.rect_stroke(r.expand(5.0), 4.0, Stroke2::new(1.3, t.accent), StrokeKind::Outside);
         let font = FontId::new(e.text.size * zoom, FontFamily::Name(e.text.font.as_str().into()));
-        let col = c32(e.text.color);
+        let col = c32(if e.text.fill.is_none() { crate::render::ink_on(e.text.color, dark) } else { e.text.color });
         let id = ui.scope_id().with("text-editor");
         let mut child = ui.new_child(UiBuilder::new().max_rect(r));
         child.set_clip_rect(self.view);
@@ -1481,7 +2035,7 @@ fn smooth_item(i: &mut Item) {
 
 /// Triangles for a stroke that has no tile yet. Vertices are shared along the line, so
 /// see-through highlighter does not show seams.
-fn mesh(painter: &Painter, s: &Stroke, o: Pos2, zoom: f32) {
+fn mesh(painter: &Painter, s: &Stroke, o: Pos2, zoom: f32, dark: bool) {
     let pts = ink::flatten(s, 3.0 / zoom);
     let hl = s.brush == Brush::Highlighter;
     let mut c = s.color;
@@ -1489,6 +2043,9 @@ fn mesh(painter: &Painter, s: &Stroke, o: Pos2, zoom: f32) {
         Brush::Highlighter => c[3] = c[3] / 2,
         Brush::Pencil => c[3] = (c[3] as f32 * 0.8) as u8,
         _ => {}
+    }
+    if !hl {
+        c = crate::render::ink_on(c, dark);
     }
     let c = c32(c);
     let mut p: Vec<(Pos2, f32)> = Vec::with_capacity(pts.len());

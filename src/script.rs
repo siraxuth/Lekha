@@ -45,7 +45,7 @@ impl Script {
         let Some(l) = self.lines.pop_front() else { return };
         self.wait = 2;
         let (c, rest) = l.split_once(' ').unwrap_or((&l, ""));
-        let nums: Vec<f32> = rest.split([' ', ',']).filter_map(|x| x.parse().ok()).collect();
+        let nums: Vec<f32> = rest.split('|').next().unwrap_or("").split([' ', ',']).filter_map(|x| x.parse().ok()).collect();
         let btn = |p: Pos2, b, d| Event::PointerButton { pos: p, button: b, pressed: d, modifiers: Modifiers::NONE };
         match c {
             "wait" => self.wait = nums.first().map_or(10, |n| *n as u32),
@@ -54,6 +54,7 @@ impl Script {
                 let ok = match rest {
                     "converted" => app.convert.as_ref().is_some_and(|c| c.ready()),
                     "saved" => app.tabs.iter().all(|t| t.changed.is_none()),
+                    "neat" => app.tabs.iter().all(|t| !t.waiting()) && !app.neat_busy(),
                     "indexed" => app.tabs.iter().all(|t| t.to_index.is_empty() && t.changed.is_none()) && !app.indexing(),
                     _ => true,
                 };
@@ -120,6 +121,51 @@ impl Script {
                 self.pen.push_back(vec![s(500.0, 400.0, false)]);
                 self.pen.push_back(vec![s(400.0, 500.0, false)]);
                 self.pen.push_back(vec![s(400.0, 500.0, true), s(450.0, 500.0, true), s(500.0, 500.0, true), s(500.0, 500.0, false)]);
+            }
+            // hand <x> <y> <size> <climb>|<text>: uneven writing that drifts, treated as if written by pen
+            "hand" if nums.len() >= 3 => {
+                let text = rest.split_once('|').map_or("", |x| x.1);
+                let (x, climb) = (nums[0], nums.get(3).copied().unwrap_or(0.0));
+                let v = crate::hwr::sample::write(text, "Mali", x, nums[1], nums[2]);
+                if let Some(t) = app.open.and_then(|i| app.tabs.get_mut(i)) {
+                    for (n, i) in v.iter().enumerate() {
+                        let dx = i.bbox().x0 - x;
+                        let j = ((n * 7919) % 13) as f32 / 13.0 - 0.5;
+                        t.write_as_pen(i.shifted(j, -climb * dx + j), &app.s);
+                    }
+                }
+            }
+            // formula <x> <y> <size> <latex>: a formula as if written by pen
+            "formula" if nums.len() >= 3 => {
+                let latex = rest.splitn(4, ' ').nth(3).unwrap_or("");
+                if let Ok(f) = crate::text::formula(latex)
+                    && let Some(t) = app.open.and_then(|i| app.tabs.get_mut(i))
+                {
+                    use vello_cpu::kurbo::Affine;
+                    let p = Affine::translate((nums[0] as f64, nums[1] as f64)) * Affine::scale(nums[2] as f64) * &f.path;
+                    crate::hwr::sample::trace(&p, 1.2).into_iter().for_each(|i| t.write_as_pen(i, &app.s));
+                }
+            }
+            // scroll <dy> <times>: wheel over the middle of the page
+            "scroll" => {
+                self.input.push_back(vec![Event::PointerMoved(pos2(500.0, 500.0))]);
+                for _ in 0..nums.get(1).map_or(1, |n| *n as usize) {
+                    self.input.push_back(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, nums[0]), phase: TouchPhase::Move, modifiers: Modifiers::NONE, source: MouseWheelSource::Unknown }]);
+                }
+            }
+            "items" => {
+                if let Some(t) = app.open.and_then(|i| app.tabs.get(i)) {
+                    for i in t.nb.pages[t.cur].items() {
+                        let b = i.bbox();
+                        let k = match &i.kind {
+                            crate::model::Kind::Text(t) => format!("text {:?} size {:.1}", t.text, t.size),
+                            crate::model::Kind::Math(m) => format!("math {:?}", m.latex),
+                            crate::model::Kind::Stroke(s) if s.brush == crate::model::Brush::Shape => format!("shape {} points", s.pts.len()),
+                            _ => continue,
+                        };
+                        println!("  {rest} {k} at {:.0},{:.0} {:.0}x{:.0} ink {}", b.x0, b.y0, b.w(), b.h(), i.ink.len());
+                    }
+                }
             }
             "copy" => self.input.push_back(vec![Event::Copy]),
             // paste <text>, or the text our last copy put on the clipboard

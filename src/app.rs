@@ -115,6 +115,10 @@ pub struct Shared {
     pub clip_mark: String,
     pub copy_out: Option<String>,
     pub asks: Vec<Ask>,
+    /// Show paper dark, because the theme is.
+    pub night: bool,
+    /// Which models are installed: text, math.
+    pub models: [bool; 2],
     pub toasts: Vec<(String, Instant, bool)>,
 }
 
@@ -207,6 +211,8 @@ commands! {
     ZoomIn2 "zoom-in2" "ซูมเข้า (สำรอง)" "Zoom in (alternative)" "Ctrl+Equals",
     ZoomOut "zoom-out" "ซูมออก" "Zoom out" "Ctrl+Minus",
     ZoomFit "zoom-fit" "พอดีหน้าจอ" "Fit page" "Ctrl+0",
+    Neat "neat" "สวยอัตโนมัติ เปิด/ปิด" "Neat writing on/off" "Ctrl+Shift+B",
+    Dark "dark" "สลับโหมดมืด" "Dark mode on/off" "Ctrl+Shift+D",
     Thinner "thinner" "เส้นบางลง" "Thinner" "OpenBracket",
     Thicker "thicker" "เส้นหนาขึ้น" "Thicker" "CloseBracket",
     Record "record" "อัดเสียง" "Record audio" "Ctrl+R",
@@ -254,6 +260,8 @@ pub enum Msg {
     ExportTo { to: PathBuf, job: Job },
     Exported(Result<PathBuf, String>),
     Read { ticket: u64, res: Result<String, String> },
+    /// Lines read in the background, ready to replace their ink.
+    Neat { nb: Id, page: Id, lines: Vec<crate::canvas::NeatLine> },
     Indexed { nb: Id, page: Id, text: String },
     Saved { path: PathBuf, failed: Option<(String, Vec<Id>)> },
     Update(Result<Option<Release>, String>, bool),
@@ -350,6 +358,8 @@ pub struct App {
     last_pos: (Pos2, f64),
     speed: f32,
     index_busy: bool,
+    neat_busy: bool,
+    warmed: bool,
     frame_ms: Option<f32>,
     /// When a model last ran; it is dropped from memory after a minute of rest.
     model_used: Option<Instant>,
@@ -370,6 +380,7 @@ pub struct NewDlg {
     pub color: Rgba,
     pub size: usize,
     pub landscape: bool,
+    pub endless: bool,
     pub cover: u8,
     pub thumbs: HashMap<(u8, u8), TextureHandle>,
 }
@@ -382,7 +393,7 @@ impl Convert {
 
 impl Default for NewDlg {
     fn default() -> Self {
-        Self { name: String::new(), paper: Paper::Dotted, color: look::PAPER_COLORS[0], size: 0, landscape: false, cover: 0, thumbs: HashMap::new() }
+        Self { name: String::new(), paper: Paper::Dotted, color: look::PAPER_COLORS[0], size: 0, landscape: false, endless: false, cover: 0, thumbs: HashMap::new() }
     }
 }
 
@@ -513,6 +524,8 @@ impl App {
                 clip_mark: String::new(),
                 copy_out: None,
                 asks: vec![],
+                night: false,
+                models: [false; 2],
                 toasts: vec![],
             },
             hub,
@@ -550,6 +563,8 @@ impl App {
             last_pos: (Pos2::ZERO, 0.0),
             speed: 0.0,
             index_busy: false,
+            neat_busy: false,
+            warmed: false,
             frame_ms: None,
             model_used: None,
             ticket: 0,
@@ -603,6 +618,10 @@ impl App {
         self.frame_ms
     }
 
+    pub fn neat_busy(&self) -> bool {
+        self.neat_busy
+    }
+
     pub fn indexing(&self) -> bool {
         self.index_busy
     }
@@ -610,6 +629,7 @@ impl App {
     pub fn refresh_models(&mut self) {
         let d = sys::models_dir();
         self.models = [What::Text.installed(&d), What::Math.installed(&d)];
+        self.s.models = self.models;
     }
 
     // ------------------------------------------------------------ files
@@ -623,7 +643,7 @@ impl App {
             Ok(mut nb) => {
                 store::collect_garbage(p, &nb);
                 if nb.pages.is_empty() {
-                    nb.pages.push(Page::new(nb.page_size, nb.template.clone()));
+                    nb.pages.push(nb.blank());
                 }
                 if self.tabs.iter().any(|t| t.nb.id == nb.id) {
                     nb.id = new_id(); // a copy of an open notebook
@@ -715,9 +735,11 @@ impl App {
         }
     }
 
-    pub fn create(&mut self, dir: &Path, name: &str, size: [f32; 2], bg: Background, cover: u8) {
+    pub fn create(&mut self, dir: &Path, name: &str, size: [f32; 2], bg: Background, cover: u8, endless: bool) {
         let p = store::free_path(dir, name, Some(store::EXT));
         let mut nb = Notebook::new(size, bg, cover);
+        nb.endless = endless;
+        nb.pages[0].endless = endless;
         match store::save(&p, &mut nb) {
             Ok(()) => {
                 self.lib.refresh();
@@ -733,7 +755,7 @@ impl App {
     pub fn quick_note(&mut self) {
         let name = format!("{} {}", self.s.t("โน้ตด่วน", "Quick note"), crate::library::date(now_ms(), true).replace(':', "."));
         let dir = self.s.cfg.library.clone();
-        self.create(&dir, &name, A4, Background::Paper { kind: Paper::Dotted, color: [255; 4] }, 3);
+        self.create(&dir, &name, A4, Background::Paper { kind: Paper::Dotted, color: [255; 4] }, 3, false);
     }
 
     /// Open a file dialog. It is created here because macOS demands the main thread.
@@ -815,7 +837,7 @@ impl App {
                         }
                         Job::Png(v) => {
                             let p = v.first().and_then(|i| pages.get(*i)).ok_or("no page")?;
-                            store::write_atomic(&to, &render::png(&Scene::of(p, &assets).whole((p.size[0] * 3.0).min(6000.0)))).map_err(e)?;
+                            store::write_atomic(&to, &render::png(&Scene::of(p, &assets).whole((p.extent()[0] * 3.0).min(6000.0)))).map_err(e)?;
                         }
                         Job::Pack => {
                             store::pack(&dir, &to).map_err(e)?;
@@ -1001,21 +1023,50 @@ impl App {
         }
     }
 
+    /// Tidy what was just written, once the pen has rested for a moment.
+    fn neaten(&mut self, ctx: &Context) {
+        let Some(t) = self.open.and_then(|i| self.tabs.get_mut(i)) else { return };
+        let want = self.s.cfg.neat && self.models.contains(&true);
+        if want && t.drawing() && !self.warmed {
+            // The models take a moment to load; do it while the first word is being written.
+            self.warmed = true;
+            self.model_used = Some(Instant::now());
+            let (rec, have) = (self.rec.clone(), self.models);
+            self.s.pool.run(move || rec.warm(have));
+        }
+        if self.neat_busy {
+            return;
+        }
+        let Some(job) = t.rest(ctx, &self.s) else { return };
+        if job.rows.is_empty() || !want {
+            return;
+        }
+        self.neat_busy = true;
+        self.model_used = Some(Instant::now());
+        let (rec, tx, c, have, nb, font) = (self.rec.clone(), self.tx.clone(), ctx.clone(), self.models, t.nb.id, self.s.cfg.hand_font.clone());
+        self.s.pool.run(move || {
+            let lines = job.rows.iter().filter_map(|r| r.read(&rec, have, &font, job.size)).collect();
+            let _ = tx.send(Msg::Neat { nb, page: job.page, lines });
+            c.request_repaint();
+        });
+    }
+
     /// Recognise and index changed pages while nothing else is happening.
     fn index_idle(&mut self, ctx: &Context) {
-        if self.index_busy {
+        if self.index_busy || self.neat_busy {
             return;
         }
         if let Some(t) = self.model_used {
             if t.elapsed() > Duration::from_secs(60) && self.convert.is_none() {
                 self.rec.unload();
                 self.model_used = None;
+                self.warmed = false;
             } else {
                 ctx.request_repaint_after(Duration::from_secs(61));
             }
         }
         for t in &mut self.tabs {
-            if t.changed.is_some() || t.busy() {
+            if t.changed.is_some() || t.busy() || t.waiting() {
                 continue;
             }
             let Some(&page) = t.to_index.iter().next() else { continue };
@@ -1093,6 +1144,13 @@ impl App {
                 {
                     c.text = Some(res);
                     self.model_used = Some(Instant::now());
+                }
+            }
+            Msg::Neat { nb, page, lines } => {
+                self.neat_busy = false;
+                self.model_used = Some(Instant::now());
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.nb.id == nb) {
+                    t.neat_done(page, lines);
                 }
             }
             Msg::Indexed { nb, page, text } => {
@@ -1175,6 +1233,16 @@ impl App {
             Cmd::NewNote => self.new_dlg = Some(NewDlg::default()),
             Cmd::Library => self.switch(None),
             Cmd::Settings => self.settings = !self.settings,
+            Cmd::Dark => {
+                self.s.cfg.look = if look::theme(ctx).dark { sys::Look::Light } else { sys::Look::Dark };
+                self.s.cfg_dirty = true;
+                look::apply(ctx, &self.s.cfg);
+            }
+            Cmd::Neat => {
+                self.s.cfg.neat = !self.s.cfg.neat;
+                self.s.cfg_dirty = true;
+                self.s.toast(if self.s.cfg.neat { self.s.t("เปิดสวยอัตโนมัติ — หยุดเขียนครู่หนึ่งแล้วจะจัดให้", "Neat writing on — pause for a moment and it tidies up") } else { self.s.t("ปิดสวยอัตโนมัติ — เก็บลายมือตามที่เขียน", "Neat writing off — ink stays as you wrote it") });
+            }
             Cmd::Save => {
                 self.save_all();
                 self.s.toast(self.s.t("บันทึกแล้ว", "Saved"));
@@ -1237,7 +1305,7 @@ impl App {
             Cmd::Export => self.export = Some(ExportDlg { kind: 0, range: String::new() }),
             Cmd::AddPage => {
                 let at = t.cur + 1;
-                t.hist.edit_pages(&mut t.nb, |n| n.pages.insert(at, Page::new(n.page_size, n.template.clone())));
+                t.hist.edit_pages(&mut t.nb, |n| n.pages.insert(at, n.blank()));
                 t.pages_changed();
                 t.goto = Some(at);
             }
@@ -1444,7 +1512,7 @@ impl App {
                             let ink = t.ink.to_array();
                             let it = Item::new(Kind::Math(Math { pos: [2.0, 2.0], size: 26.0, color: ink, latex: text.clone() }));
                             let b = it.bbox().grow(3.0);
-                            let sc = Scene { size: [b.x1, b.y1], bg: None, items: Arc::new(vec![it]), hide: Arc::default(), assets: Assets::new(PathBuf::new()), dark: t.dark };
+                            let sc = Scene { size: [b.x1, b.y1], bg: None, items: Arc::new(vec![it]), hide: Arc::default(), assets: Assets::new(PathBuf::new()), dark: false, night: false };
                             let k = 2.0;
                             let pm = sc.raster(k, [0.0; 2], (b.x1 * k).clamp(1.0, 4000.0) as u16, (b.y1 * k).clamp(1.0, 2000.0) as u16);
                             c.preview = Some((text.clone(), ctx.load_texture("math", color_image(&pm), TextureOptions::LINEAR)));
@@ -1737,6 +1805,7 @@ impl eframe::App for App {
                 None => self.import(&ctx, dropped, Dest::Folder(self.lib.dir.clone())),
             }
         }
+        self.s.night = self.s.cfg.night_paper && look::theme(&ctx).dark;
         self.shortcuts(&ctx);
         self.playback(&ctx);
         if !self.present {
@@ -1762,6 +1831,7 @@ impl eframe::App for App {
             ctx.copy_text(s);
         }
         self.autosave(&ctx);
+        self.neaten(&ctx);
         self.index_idle(&ctx);
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let t = look::theme(&ctx);

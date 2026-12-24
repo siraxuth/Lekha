@@ -312,12 +312,47 @@ pub fn is_dark(c: Rgba) -> bool {
     (c[0] as u32 * 299 + c[1] as u32 * 587 + c[2] as u32 * 114) / 1000 < 110
 }
 
-pub fn background(s: &mut dyn Sink, bg: &Background, size: [f32; 2]) {
+/// Paper as it looks at night: the light sheets turn dark, each keeping a hint of its tint.
+pub fn night_paper(c: Rgba) -> Rgba {
+    if is_dark(c) {
+        return c;
+    }
+    let k = |v: u8, base: f32| (base + (v as f32 - 243.0) * 0.45).clamp(16.0, 60.0) as u8;
+    [k(c[0], 29.0), k(c[1], 33.0), k(c[2], 35.0), c[3]]
+}
+
+/// Is the page dark as shown?
+pub fn page_dark(bg: &Background, night: bool) -> bool {
+    matches!(bg, Background::Paper { color, .. } if night || is_dark(*color))
+}
+
+/// Ink as it looks on this paper. Dark ink turns light on dark paper; saved colours never change.
+pub fn ink_on(c: Rgba, dark: bool) -> Rgba {
+    if !dark {
+        return c;
+    }
+    let l = (c[0] as f32 * 0.299 + c[1] as f32 * 0.587 + c[2] as f32 * 0.114) / 255.0;
+    if l > 0.55 {
+        return c;
+    }
+    // Mix towards white, the darker the more; greys end near white and hues stay recognisable.
+    let grey = c[..3].iter().max().zip(c[..3].iter().min()).is_some_and(|(a, b)| a - b < 40);
+    let k = if grey { 0.92 - l * 0.7 } else { ((0.62 - l) * 0.95).clamp(0.0, 0.7) };
+    let m = |v: u8| (v as f32 + (255.0 - v as f32) * k) as u8;
+    [m(c[0]), m(c[1]), m(c[2]), c[3]]
+}
+
+/// `view` is the part that will be seen; patterns are only drawn there.
+pub fn background(s: &mut dyn Sink, bg: &Background, size: [f32; 2], night: bool, view: &Rect) {
     let [w, h] = size;
     match bg {
         Background::Paper { kind, color } => {
-            s.fill(&rect_path([0.0, 0.0, w, h]), *color, false);
-            paper(s, *kind, is_dark(*color), w, h);
+            let c = if night { night_paper(*color) } else { *color };
+            let e = Rect { x0: view.x0.max(0.0), y0: view.y0.max(0.0), x1: view.x1.min(w), y1: view.y1.min(h) };
+            if e.x1 > e.x0 && e.y1 > e.y0 {
+                s.fill(&rect_path([e.x0, e.y0, e.x1 - e.x0, e.y1 - e.y0]), c, false);
+                paper(s, *kind, is_dark(c), w, h, &e);
+            }
         }
         Background::Pdf { asset, page } => {
             s.fill(&rect_path([0.0, 0.0, w, h]), [255; 4], false);
@@ -330,7 +365,7 @@ pub fn background(s: &mut dyn Sink, bg: &Background, size: [f32; 2]) {
     }
 }
 
-fn paper(s: &mut dyn Sink, kind: Paper, dark: bool, w: f32, h: f32) {
+fn paper(s: &mut dyn Sink, kind: Paper, dark: bool, w: f32, h: f32, view: &Rect) {
     let faint: Rgba = if dark { [255, 255, 255, 44] } else { [70, 100, 140, 70] };
     let light: Rgba = if dark { [255, 255, 255, 22] } else { [70, 100, 140, 36] };
     let red: Rgba = if dark { [255, 130, 130, 90] } else { [225, 90, 90, 120] };
@@ -344,13 +379,23 @@ fn paper(s: &mut dyn Sink, kind: Paper, dark: bool, w: f32, h: f32) {
         s.line(&p, LineStyle { width: wd, dashed: false, flat: true }, c, false);
     };
     let steps = |from: f32, to: f32, by: f32| (0..).map(move |i| from + i as f32 * by).take_while(move |v| *v < to);
+    // The same steps, starting just before what is seen: an endless page can be very large.
+    let seen = |from: f32, to: f32, by: f32, a: f32, b: f32| {
+        let skip = ((a - from) / by).floor().max(0.0);
+        (0..).map(move |i| from + (skip + i as f32) * by).take_while(move |v| *v < to && *v <= b + by)
+    };
+    let (vx0, vx1, vy0, vy1) = (view.x0, view.x1, view.y0, view.y1);
     let ruled = |s: &mut dyn Sink, top: f32, gap: f32, x0: f32, x1: f32, y1: f32| {
-        let v: Vec<_> = steps(top, y1, gap).map(|y| [x0, y, x1, y]).collect();
+        let (x0, x1) = (x0.max(vx0 - 2.0), x1.min(vx1 + 2.0));
+        if x0 >= x1 {
+            return;
+        }
+        let v: Vec<_> = seen(top, y1, gap, vy0, vy1).map(|y| [x0, y, x1, y]).collect();
         lines(s, &v, faint, 0.7);
     };
     let grid = |s: &mut dyn Sink, gap: f32, c: Rgba, wd: f32| {
-        let mut v: Vec<_> = steps(gap, h, gap).map(|y| [0.0, y, w, y]).collect();
-        v.extend(steps(gap, w, gap).map(|x| [x, 0.0, x, h]));
+        let mut v: Vec<_> = seen(gap, h, gap, vy0, vy1).map(|y| [vx0.max(0.0), y, vx1.min(w), y]).collect();
+        v.extend(seen(gap, w, gap, vx0, vx1).map(|x| [x, vy0.max(0.0), x, vy1.min(h)]));
         lines(s, &v, c, wd);
     };
     let label = |s: &mut dyn Sink, x: f32, y: f32, size: f32, t: &str| {
@@ -362,8 +407,8 @@ fn paper(s: &mut dyn Sink, kind: Paper, dark: bool, w: f32, h: f32) {
         Paper::RuledNarrow => ruled(s, 60.0, 18.0, 0.0, w, h - 16.0),
         Paper::Dotted => {
             let mut p = BezPath::new();
-            for y in steps(18.0, h, 18.0) {
-                for x in steps(18.0, w, 18.0) {
+            for y in seen(18.0, h, 18.0, vy0, vy1) {
+                for x in seen(18.0, w, 18.0, vx0, vx1) {
                     p.move_to((x as f64, y as f64));
                     p.line_to((x as f64 + 0.01, y as f64));
                 }
@@ -441,8 +486,27 @@ fn paper(s: &mut dyn Sink, kind: Paper, dark: bool, w: f32, h: f32) {
     }
 }
 
+fn at_night(k: &Kind) -> Kind {
+    let mut k = k.clone();
+    match &mut k {
+        Kind::Stroke(s) if s.brush != Brush::Highlighter => s.color = ink_on(s.color, true),
+        // Text on its own coloured ground, such as a sticky note, already reads well.
+        Kind::Text(t) if t.fill.is_none() => t.color = ink_on(t.color, true),
+        Kind::Math(m) => m.color = ink_on(m.color, true),
+        _ => {}
+    }
+    k
+}
+
 pub fn item(s: &mut dyn Sink, it: &Item, scale: f32, dark: bool) {
-    match &it.kind {
+    let night;
+    let kind = if dark {
+        night = at_night(&it.kind);
+        &night
+    } else {
+        &it.kind
+    };
+    match kind {
         Kind::Stroke(st) => {
             let hl = st.brush == Brush::Highlighter;
             if let Some(f) = st.fill
@@ -534,23 +598,25 @@ pub struct Scene {
     pub assets: Arc<Assets>,
     /// Paper colour hint when `bg` is `None`.
     pub dark: bool,
+    /// Show light paper as dark.
+    pub night: bool,
 }
 
 impl Scene {
     pub fn of(p: &Page, assets: &Arc<Assets>) -> Self {
-        Self { size: p.size, bg: Some(p.bg.clone()), items: p.items.clone().unwrap_or_default(), hide: Arc::default(), assets: assets.clone(), dark: false }
+        Self { size: p.extent(), bg: Some(p.bg.clone()), items: p.items.clone().unwrap_or_default(), hide: Arc::default(), assets: assets.clone(), dark: false, night: false }
     }
 
     /// Render `w`x`h` pixels whose top left corner is at pixel `off` of the scaled page.
     pub fn raster(&self, scale: f32, off: [f32; 2], w: u16, h: u16) -> Pixmap {
         let base = Affine::translate((-off[0] as f64, -off[1] as f64)) * Affine::scale(scale as f64);
         let mut r = Raster { ctx: RenderContext::new(w.max(1), h.max(1)), base, scale, assets: &self.assets };
+        let view = Rect { x0: off[0] / scale, y0: off[1] / scale, x1: (off[0] + w as f32) / scale, y1: (off[1] + h as f32) / scale };
         let mut dark = self.dark;
         if let Some(bg) = &self.bg {
-            dark = matches!(bg, Background::Paper { color, .. } if is_dark(*color));
-            background(&mut r, bg, self.size);
+            dark = page_dark(bg, self.night);
+            background(&mut r, bg, self.size, self.night, &view.grow(1.0));
         }
-        let view = Rect { x0: off[0] / scale, y0: off[1] / scale, x1: (off[0] + w as f32) / scale, y1: (off[1] + h as f32) / scale };
         for it in self.items.iter() {
             if !self.hide.contains(&it.id) && it.bbox().grow(6.0).hits(&view) {
                 item(&mut r, it, scale, dark);
@@ -562,8 +628,9 @@ impl Scene {
 
     /// The whole page, `width` pixels wide.
     pub fn whole(&self, width: f32) -> Pixmap {
-        let s = width / self.size[0];
-        self.raster(s, [0.0; 2], width.ceil() as u16, (self.size[1] * s).ceil() as u16)
+        let s = (width / self.size[0]).min(16_000.0 / self.size[0].max(self.size[1]));
+        let width = self.size[0] * s;
+        self.raster(s, [0.0; 2], (width - 0.01).ceil() as u16, (self.size[1] * s - 0.01).ceil() as u16)
     }
 }
 
@@ -634,7 +701,7 @@ mod tests {
     use super::*;
 
     fn scene(items: Vec<Arc<Item>>, bg: Option<Background>) -> Scene {
-        Scene { size: [200.0, 200.0], bg, items: Arc::new(items), hide: Arc::default(), assets: Assets::new("/nonexistent".into()), dark: false }
+        Scene { size: [200.0, 200.0], bg, items: Arc::new(items), hide: Arc::default(), assets: Assets::new("/nonexistent".into()), dark: false, night: false }
     }
     fn hl(y: f32) -> Arc<Item> {
         Item::new(Kind::Stroke(Stroke {

@@ -98,16 +98,17 @@ pub fn apply(ctx: &Context, cfg: &Config) {
     ctx.all_styles_mut(|s| {
         use FontFamily::Proportional as P;
         s.text_styles = [
-            (TextStyle::Small, FontId::new(12.0, P)),
-            (TextStyle::Body, FontId::new(14.0, P)),
-            (TextStyle::Button, FontId::new(14.0, P)),
+            (TextStyle::Small, FontId::new(12.5, P)),
+            (TextStyle::Body, FontId::new(15.0, P)),
+            (TextStyle::Button, FontId::new(15.0, P)),
             (TextStyle::Heading, FontId::new(22.0, FontFamily::Name("bold".into()))),
             (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
         ]
         .into();
         s.spacing.item_spacing = vec2(8.0, 6.0);
-        s.spacing.button_padding = vec2(10.0, 5.0);
-        s.spacing.interact_size.y = 30.0;
+        s.spacing.button_padding = vec2(12.0, 6.0);
+        s.spacing.interact_size.y = 34.0;
+        s.spacing.icon_width = 20.0;
         s.spacing.menu_margin = Margin::same(8);
         s.spacing.window_margin = Margin::same(18);
         s.interaction.tooltip_delay = 0.4;
@@ -164,7 +165,7 @@ pub fn icon(i: &str, size: f32) -> RichText {
 /// Square icon button; filled glyph and tinted ground when active.
 pub fn tool(ui: &mut Ui, glyph: &str, active: bool, tip: &str) -> Response {
     let t = theme(ui.ctx());
-    let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click());
     let bg = if active { t.soft } else if resp.hovered() { t.accent.gamma_multiply(0.10) } else { Color32::TRANSPARENT };
     ui.painter().rect_filled(r.shrink(1.0), 9.0, bg);
     if resp.has_focus() {
@@ -172,38 +173,38 @@ pub fn tool(ui: &mut Ui, glyph: &str, active: bool, tip: &str) -> Response {
     }
     let fam = FontFamily::Name(if active { "fill" } else { "line" }.into());
     let c = if !ui.is_enabled() { t.dim.gamma_multiply(0.45) } else if active { t.accent } else { t.ink };
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, FontId::new(20.0, fam), c);
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, FontId::new(24.0, fam), c);
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, active, tip));
     resp.on_hover_text(tip)
 }
 
 pub fn swatch(ui: &mut Ui, c: [u8; 4], active: bool) -> Response {
     let t = theme(ui.ctx());
-    let (r, resp) = ui.allocate_exact_size(vec2(26.0, 36.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(34.0, 42.0), Sense::click());
     let col = Color32::from_rgb(c[0], c[1], c[2]);
     let p = ui.painter();
     if active {
-        p.circle_stroke(r.center(), 11.5, Stroke::new(2.0, t.accent));
+        p.circle_stroke(r.center(), 15.0, Stroke::new(2.4, t.accent));
     }
-    p.circle(r.center(), if active { 8.0 } else { 9.0 }, col, Stroke::new(1.0, t.line));
+    p.circle(r.center(), if active { 11.0 } else { 12.0 }, col, Stroke::new(1.0, t.line));
     resp
 }
 
 pub fn primary(ui: &mut Ui, label: impl Into<String>) -> Response {
     let t = theme(ui.ctx());
     let fg = if t.dark { Color32::from_rgb(12, 34, 33) } else { Color32::WHITE };
-    ui.add(Button::new(RichText::new(label).color(fg)).fill(t.accent).min_size(vec2(0.0, 32.0)))
+    ui.add(Button::new(RichText::new(label).color(fg)).fill(t.accent).min_size(vec2(0.0, 40.0)))
 }
 
 pub fn sep(ui: &mut Ui) {
     let t = theme(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(9.0, 36.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(9.0, 42.0), Sense::hover());
     ui.painter().vline(r.center().x, r.y_range().shrink(8.0), Stroke::new(1.0, t.line));
 }
 
 /// Menu entry with an icon.
 pub fn entry(ui: &mut Ui, glyph: &str, label: &str) -> bool {
-    let r = ui.add(Button::new(format!("{glyph}   {label}")).frame_when_inactive(false).min_size(vec2(190.0, 30.0)));
+    let r = ui.add(Button::new(format!("{glyph}   {label}")).frame_when_inactive(false).min_size(vec2(220.0, 40.0)));
     if r.clicked() {
         ui.close();
     }
@@ -217,9 +218,11 @@ pub fn cover(p: &Painter, r: Rect, n: u8, thumb: Option<TextureId>) {
     let soft = Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(46) };
     p.add(soft.as_shape(r, 7.0));
     if let Some(t) = thumb {
-        p.rect_filled(r, 7.0, Color32::WHITE);
+        // Bright pages are easier on the eye a little dimmed in the dark theme.
+        let tint = if theme(p.ctx()).dark { Color32::from_gray(205) } else { Color32::WHITE };
+        p.rect_filled(r, 7.0, tint);
         let inner = Rect::from_min_max(r.min + vec2(9.0, 0.0), r.max);
-        p.add(epaint::RectShape::filled(inner, CornerRadius { nw: 0, sw: 0, ne: 7, se: 7 }, Color32::WHITE).with_texture(t, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))));
+        p.add(epaint::RectShape::filled(inner, CornerRadius { nw: 0, sw: 0, ne: 7, se: 7 }, tint).with_texture(t, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))));
         p.rect_filled(Rect::from_min_size(r.min, vec2(9.0, r.height())), CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, base);
     } else {
         p.rect_filled(r, 7.0, base);
@@ -253,6 +256,6 @@ pub fn empty(ui: &mut Ui, glyph: &str, title: &str, hint: &str) {
 pub const PAPER_COLORS: [[u8; 4]; 5] = [[255, 255, 255, 255], [255, 250, 232, 255], [232, 243, 238, 255], [44, 50, 54, 255], [20, 22, 25, 255]];
 
 pub fn checkmark(ui: &mut Ui, on: bool, label: &str) -> bool {
-    let r = ui.add(Button::new(format!("{}   {label}", if on { ic::CHECK } else { "     " })).frame_when_inactive(false).min_size(vec2(190.0, 30.0)));
+    let r = ui.add(Button::new(format!("{}   {label}", if on { ic::CHECK } else { "     " })).frame_when_inactive(false).min_size(vec2(220.0, 40.0)));
     r.clicked()
 }

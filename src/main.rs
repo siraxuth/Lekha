@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod art;
+mod assist;
 mod app;
 mod audio;
 mod canvas;
@@ -32,7 +34,7 @@ const HELP: &str = "Lekha - handwriting notebook
 struct Log;
 impl log::Log for Log {
     fn enabled(&self, m: &log::Metadata) -> bool {
-        m.level() <= log::Level::Warn
+        m.level() <= log::max_level() && (m.level() <= log::Level::Warn || m.target().starts_with("lekha"))
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
@@ -44,7 +46,7 @@ impl log::Log for Log {
 
 fn main() {
     sys::exe();
-    let _ = log::set_logger(&Log).map(|()| log::set_max_level(log::LevelFilter::Warn));
+    let _ = log::set_logger(&Log).map(|()| log::set_max_level(if std::env::var_os("LEKHA_DEBUG").is_some() { log::LevelFilter::Debug } else { log::LevelFilter::Warn }));
     // Paths are made absolute: a running instance may have another working directory.
     let args: Vec<String> = std::env::args()
         .skip(1)

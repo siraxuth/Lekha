@@ -122,20 +122,110 @@ impl Recognizer {
                 What::Text => {
                     let mut out = Vec::new();
                     for l in lines(ink) {
-                        let s = read_line(&net, &l)?;
+                        let s = read_line(&net, &l)?.0;
                         if !s.is_empty() {
                             out.push(s);
                         }
                     }
                     Ok(out.join("\n"))
                 }
-                What::Math => read_math(&net, ink),
+                What::Math => Ok(read_math(&net, ink)?.0),
             }
         };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(go))
             .unwrap_or_else(|_| Err("recogniser crashed".into()))
             .map_err(|e| e.to_string())
     }
+}
+
+/// What a line of handwriting turned out to be.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Seen {
+    Text(String),
+    Math(String),
+    /// Better left as it was written.
+    Unsure,
+}
+
+/// Below these the reading is more likely to spoil the note than to improve it.
+/// Measured with the `confidence` test: below this, wrong readings outnumber right ones.
+const SURE_TEXT: f32 = 0.74;
+const SURE_MATH: f32 = 0.70;
+
+fn thai(c: char) -> bool {
+    ('\u{0E01}'..='\u{0E5B}').contains(&c)
+}
+
+/// Do these letters look like a formula rather than words?
+fn mathy(s: &str) -> bool {
+    let n = |f: &dyn Fn(char) -> bool| s.chars().filter(|c| f(*c)).count();
+    let words = s.split(|c: char| !c.is_alphabetic()).filter(|w| w.chars().count() >= 3 && !matches!(*w, "sin" | "cos" | "tan" | "log" | "lim" | "cot" | "sec")).count();
+    let signs = n(&|c| "=+-−–×÷*/^<>≤≥()[]{}√∫∑π|".contains(c));
+    let digits = n(&|c| c.is_ascii_digit());
+    // Digits go to the formula reader as well: the text reader likes to double them.
+    n(&thai) == 0 && words == 0 && (signs > 0 || digits > 0 || n(&|c: char| c.is_alphabetic()) > 0)
+}
+
+impl Recognizer {
+    /// Read one line without knowing what it is.
+    pub fn guess(&self, ink: &[Arc<Item>], stacked: bool, have: [bool; 2]) -> Result<Seen, String> {
+        let go = || -> Res<Seen> {
+            let text = if have[0] && !stacked { Some(read_line(&*self.net(What::Text)?, ink)?) } else { None };
+            log::debug!("text {text:?}");
+            let plain = |t: &Option<(String, f32)>| match t {
+                Some((s, p)) if *p >= SURE_TEXT && !s.is_empty() => Seen::Text(s.clone()),
+                _ => Seen::Unsure,
+            };
+            // Words, or anything Thai, need no second opinion; a doubtful reading may still be a formula.
+            if !have[1] || text.as_ref().is_some_and(|t| t.0.contains(thai) || (t.1 >= SURE_TEXT && !mathy(&t.0))) {
+                return Ok(plain(&text));
+            }
+            let (m, p) = read_math(&*self.net(What::Math)?, ink)?;
+            let m = m.replace("\\limits", "");
+            log::debug!("math {m} {p}");
+            // A formula that is only words means the reader lost its way.
+            let odd = ["\\text", "\\mathrm", "\\begin", "\\operatorname", "\\mathbb", "\\mathcal"].iter().any(|x| m.contains(x));
+            if p >= SURE_MATH && !m.is_empty() && !odd && text::formula(&m).is_ok() {
+                // Lone digits look better in the handwriting font.
+                return Ok(if m.chars().all(|c| c.is_ascii_digit() || ".,".contains(c)) { Seen::Text(m) } else { Seen::Math(m) });
+            }
+            Ok(match plain(&text) {
+                // A single letter is easily misread; leave it alone unless both agree.
+                Seen::Text(s) if s.chars().count() < 2 || s.chars().any(|c| c.is_ascii_digit()) => Seen::Unsure,
+                s => s,
+            })
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(go)).unwrap_or_else(|_| Err("recogniser crashed".into())).map_err(|e| e.to_string())
+    }
+
+    /// Load the models ahead of time, so the first line does not have to wait for them.
+    pub fn warm(&self, have: [bool; 2]) {
+        for (w, h) in [What::Text, What::Math].into_iter().zip(have) {
+            if h && let Err(e) = self.net(w) {
+                log::warn!("{w:?}: {e}");
+            }
+        }
+    }
+}
+
+/// Text in a handwriting font standing on `base`, letters as tall as they were written.
+/// `like` is the size used for the line before, kept when it is close.
+pub fn neat(s: &str, ink: &[Arc<Item>], letter: f32, base: f32, like: Option<f32>, font: &str, color: Rgba) -> Arc<Item> {
+    let b = crate::assist::path_bounds(ink);
+    let mut t = Text { pos: [b.x0, 0.0], width: 20_000.0, text: s.into(), font: font.into(), size: 100.0, color, bold: false, underline: false, align: 0, fill: None };
+    let wide = |t: &Text| text::layout(t).lines.iter().map(|l| l[1]).fold(1.0, f32::max);
+    // Letters in these fonts are a little over half as tall as the font size.
+    let tall = letter / 0.58;
+    let across = b.w() / wide(&t) * 100.0;
+    t.size = tall.min(across * 1.3).max(across * 0.7).clamp(8.0, 160.0);
+    if let Some(l) = like
+        && (0.7..1.45).contains(&(l / t.size))
+    {
+        t.size = l;
+    }
+    t.width = wide(&t) + t.size * 0.3;
+    t.pos[1] = base - text::layout(&t).lines.first().map_or(t.size, |l| l[2]);
+    Item::new(Kind::Text(t))
 }
 
 fn load(p: &Path) -> Res<Model> {
@@ -228,6 +318,7 @@ fn picture(ink: &[Arc<Item>], side: usize, pad: f32, fit: bool, outside: f32) ->
         hide: Arc::default(),
         assets: Assets::new(PathBuf::new()),
         dark: false,
+        night: false,
     };
     let (w, h) = ((b.w() * scale).round().max(1.0), (b.h() * scale).round().max(1.0));
     let pm = scene.raster(scale, [b.x0 * scale, b.y0 * scale], w as u16, h as u16);
@@ -269,15 +360,18 @@ fn run(m: &Model, inputs: Vec<(&str, ValueOrView)>, outputs: &[&str]) -> Res<Vec
     Ok(m.run(ins, &outs, None)?)
 }
 
-fn argmax(v: &Value) -> Res<usize> {
+/// Best token and how sure the model is of it, 0..=1.
+fn argmax(v: &Value) -> Res<(usize, f32)> {
     let t: Tensor<f32> = v.clone().try_into()?;
     let last = t.size(t.ndim() - 1);
     let d = t.to_vec();
     let row = &d[d.len() - last..];
-    Ok((0..last).max_by(|&a, &b| row[a].total_cmp(&row[b])).unwrap_or(0))
+    let best = (0..last).max_by(|&a, &b| row[a].total_cmp(&row[b])).unwrap_or(0);
+    let sum: f32 = row.iter().map(|x| (x - row[best]).exp()).sum();
+    Ok((best, 1.0 / sum))
 }
 
-fn read_line(net: &Net, ink: &[Arc<Item>]) -> Res<String> {
+fn read_line(net: &Net, ink: &[Arc<Item>]) -> Res<(String, f32)> {
     const S: usize = 384;
     let g = picture(ink, S, 0.18, false, 1.0);
     let mut px = Vec::with_capacity(3 * S * S);
@@ -287,10 +381,13 @@ fn read_line(net: &Net, ink: &[Arc<Item>]) -> Res<String> {
     let x = NdTensor::from_data([1, 3, S, S], px);
     let hidden = run(&net.enc, vec![("pixel_values", x.into())], &["hidden"])?.remove(0);
     let mut ids: Vec<i32> = vec![5];
+    let mut sure = Sure::default();
     while ids.len() < 96 {
         let t = NdTensor::from_data([1, ids.len()], ids.clone());
         let l = run(&net.dec, vec![("ids", t.into()), ("hidden", (&hidden).into())], &["logits"])?;
-        let n = argmax(&l[0])? as i32;
+        let (n, p) = argmax(&l[0])?;
+        let n = n as i32;
+        sure.add(p);
         // 6 ends the line. Endless repetition means the model has lost its place.
         if n == 6 || (ids.len() > 8 && ids[ids.len() - 6..].iter().all(|i| *i == n)) {
             break;
@@ -298,7 +395,22 @@ fn read_line(net: &Net, ink: &[Arc<Item>]) -> Res<String> {
         ids.push(n);
     }
     let s: String = ids[1..].iter().filter_map(|i| net.vocab.get(*i as usize)).map(String::as_str).collect();
-    Ok(tidy(&s.replace('▁', " ")))
+    Ok((tidy(&s.replace('▁', " ")), sure.get()))
+}
+
+/// Confidence of a whole reading: the mean, pulled down by its weakest token.
+#[derive(Default)]
+struct Sure(f32, u32, Option<f32>);
+impl Sure {
+    fn add(&mut self, p: f32) {
+        self.0 += p.max(1e-4).ln();
+        self.1 += 1;
+        self.2 = Some(self.2.unwrap_or(1.0).min(p));
+    }
+    fn get(&self) -> f32 {
+        let mean = (self.0 / self.1.max(1) as f32).exp();
+        mean * 0.6 + self.2.unwrap_or(0.0) * 0.4
+    }
 }
 
 /// Repair Thai spelled with split vowels and doubled marks.
@@ -313,7 +425,7 @@ pub fn tidy(s: &str) -> String {
     out
 }
 
-fn read_math(net: &Net, ink: &[Arc<Item>]) -> Res<String> {
+fn read_math(net: &Net, ink: &[Arc<Item>]) -> Res<(String, f32)> {
     const S: usize = 384;
     let g = picture(ink, S, 0.02, true, 0.0);
     let px: Vec<f32> = g.iter().map(|v| (v - 0.7931) / 0.1738).collect();
@@ -322,6 +434,7 @@ fn read_math(net: &Net, ink: &[Arc<Item>]) -> Res<String> {
     let cross = run(&net.enc, vec![("pixel_values", x.into())], &CROSS)?;
     let mut past: Vec<Value> = (0..4).map(|_| Tensor::<f32>::zeros(&[1, 16, 0, 24]).into()).collect();
     let (mut tok, mut out) = (0i32, Vec::new());
+    let mut sure = Sure::default();
     for _ in 0..400 {
         let ids = NdTensor::from_data([1, 1], vec![tok]);
         let mut inp: Vec<(&str, ValueOrView)> = vec![("input_ids", ids.into())];
@@ -332,7 +445,9 @@ fn read_math(net: &Net, ink: &[Arc<Item>]) -> Res<String> {
             inp.push((n, v.into()));
         }
         let mut r = run(&net.dec, inp, &["logits", "present_k_0", "present_v_0", "present_k_1", "present_v_1"])?;
-        tok = argmax(&r[0])? as i32;
+        let (t, p) = argmax(&r[0])?;
+        tok = t as i32;
+        sure.add(p);
         if tok == 2 {
             break;
         }
@@ -341,7 +456,7 @@ fn read_math(net: &Net, ink: &[Arc<Item>]) -> Res<String> {
             out.extend(net.vocab.get(tok as usize).cloned());
         }
     }
-    Ok(join_latex(&out))
+    Ok((join_latex(&out), sure.get()))
 }
 
 /// Join tokens, keeping a space only where a command would swallow the next letter.
@@ -491,6 +606,74 @@ pub mod tests {
             let got = r.read(What::Math, &ink).unwrap();
             println!("{want} -> {got}");
             assert_eq!(got.replace(' ', ""), want);
+        }
+    }
+
+    /// Pretend handwriting with tremble and uneven letters.
+    fn shaky(s: &str, font: &str, amount: f32) -> Vec<Arc<Item>> {
+        let mut k = 7u32;
+        let mut r = move || {
+            k = k.wrapping_mul(1664525).wrapping_add(1013904223);
+            (k >> 8) as f32 / 16_777_216.0 - 0.5
+        };
+        write(s, font, 40.0, 40.0, 30.0)
+            .iter()
+            .map(|i| {
+                let mut c = (**i).clone();
+                c.transform([0.0; 2], 1.0, 1.0, 0.0, [r() * amount, r() * amount]);
+                Arc::new(c)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn guesses_what_a_line_is() {
+        let Some(r) = reader() else { return };
+        for (s, amount) in [("สวัสดีครับ", 0.0), ("วันนี้เรียนฟิสิกส์", 1.5), ("พลังงานจลน์", 2.0), ("hello world", 1.0), ("12345", 1.0), ("2x+5=9", 1.0), ("asdkjhq", 3.0), ("สวัสดี", 9.0)] {
+            let t = std::time::Instant::now();
+            let v = shaky(s, "Mali", amount);
+            println!("{s} ±{amount} -> {:?} {:?} in {:?}", read_line(&r.net(What::Text).unwrap(), &v).unwrap(), r.guess(&v, false, [true; 2]).unwrap(), t.elapsed());
+        }
+        for want in ["\\frac{a}{b}", "x^{2}+y^{2}=z^{2}", "\\sqrt{x+1}", "\\int_{0}^{1}x^{2}dx"] {
+            let f = text::formula(want).unwrap();
+            let ink = trace(&(vello_cpu::kurbo::Affine::scale(40.0) * &f.path), 1.0);
+            let h = crate::assist::letter(&ink);
+            println!("{want} -> {:?} {:?}", r.guess(&ink, crate::assist::stacked(&ink, h), [true; 2]).unwrap(), read_math(&r.net(What::Math).unwrap(), &ink).unwrap());
+        }
+        assert_eq!(r.guess(&shaky("สวัสดีครับ", "Mali", 0.0), false, [true; 2]).unwrap(), Seen::Text("สวัสดีครับ".into()));
+        let f = text::formula("x^{2}+y^{2}=z^{2}").unwrap();
+        let ink = trace(&(vello_cpu::kurbo::Affine::scale(40.0) * &f.path), 1.0);
+        assert_eq!(r.guess(&ink, false, [true; 2]).unwrap(), Seen::Math("x^{2}+y^{2}=z^{2}".into()));
+    }
+
+    /// Prints how sure the reader is of right and wrong readings; for choosing `SURE_TEXT`.
+    #[test]
+    #[ignore = "measurement"]
+    fn confidence() {
+        let Some(r) = reader() else { return };
+        let net = r.net(What::Text).unwrap();
+        let lines = ["การเคลื่อนที่แบบวงกลม", "แรงลัพธ์เท่ากับศูนย์", "ความเร่งเข้าสู่ศูนย์กลาง", "ประเทศไทย", "การบ้านวันศุกร์", "สอบกลางภาค", "โครงสร้างข้อมูล", "น้ำหนักและมวล", "ปฏิกิริยาเคมี", "อ่านหนังสือบทที่สอง", "ประชุมบ่ายวันนี้", "เซลล์พืชและสัตว์", "Newton second law", "homework for Monday", "cell membrane", "Data structure", "chapter two", "energy", "ฝนตกหนัก", "ใบไม้สีเขียว"];
+        let mut v = vec![];
+        for s in lines {
+            for (font, amount) in [("Mali", 1.0), ("Itim", 2.5), ("Mali", 4.0)] {
+                let (got, p) = read_line(&net, &shaky(s, font, amount)).unwrap();
+                v.push((p, got == s, s, got));
+            }
+        }
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        v.iter().for_each(|x| println!("{:.3} {} {} -> {}", x.0, if x.1 { "ok " } else { "BAD" }, x.2, x.3));
+    }
+
+    #[test]
+    fn neat_text_stands_on_the_line() {
+        for s in ["กา", "น้ำ", "ปู่ย่า", "Lekha"] {
+            let ink = write(s, "Mali", 100.0, 50.0, 30.0);
+            let h = crate::assist::letter(&ink);
+            let i = neat(s, &ink, h, 90.0, None, "Mali", [0, 0, 0, 255]);
+            let Kind::Text(t) = &i.kind else { panic!() };
+            let l = text::layout(t);
+            assert!((t.pos[1] + l.lines[0][2] - 90.0).abs() < 0.01);
+            assert!((t.size / 30.0 - 1.0).abs() < 0.3, "{s}: {}", t.size);
         }
     }
 

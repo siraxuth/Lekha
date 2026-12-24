@@ -1,6 +1,7 @@
 //! Tab strip, toolbars, page panel and dialogs around the writing surface.
 
 use crate::{
+    art,
     app::{App, Cmd, Element, Dest, ExportDlg, Job, Msg, NewDlg, Panel, SIZES, Tool},
     audio::Player,
     canvas::color_image,
@@ -19,6 +20,22 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+/// Tool bar order; what does not fit moves into "More" from the end.
+const TOOLS: [(Cmd, Tool, &str, &str); 12] = [
+    (Cmd::Pen, Tool::Pen, "ปากกา", "Pen"),
+    (Cmd::Pencil, Tool::Pencil, "ดินสอ", "Pencil"),
+    (Cmd::Highlighter, Tool::Highlighter, "ไฮไลต์", "Marker"),
+    (Cmd::Eraser, Tool::Eraser, "ยางลบ", "Eraser"),
+    (Cmd::Lasso, Tool::Lasso, "เลือก", "Lasso"),
+    (Cmd::Shape, Tool::Shape, "รูปทรง", "Shapes"),
+    (Cmd::Text, Tool::Text, "พิมพ์", "Text"),
+    (Cmd::Hand, Tool::Hand, "เลื่อน", "Pan"),
+    (Cmd::Image, Tool::Image, "รูปภาพ", "Image"),
+    (Cmd::Elements, Tool::Elements, "สติกเกอร์", "Stickers"),
+    (Cmd::Tape, Tool::Tape, "เทปปิด", "Tape"),
+    (Cmd::Laser, Tool::Laser, "เลเซอร์", "Laser"),
+];
+
 const PAPER_NAMES: [(&str, &str); 12] = [
     ("เปล่า", "Blank"),
     ("เส้นบรรทัด", "Ruled"),
@@ -35,7 +52,7 @@ const PAPER_NAMES: [(&str, &str); 12] = [
 ];
 
 fn scene(items: Vec<Arc<Item>>, bg: Option<Background>, size: [f32; 2], dir: PathBuf) -> Scene {
-    Scene { size, bg, items: Arc::new(items), hide: Arc::default(), assets: Assets::new(dir), dark: false }
+    Scene { size, bg, items: Arc::new(items), hide: Arc::default(), assets: Assets::new(dir), dark: false, night: false }
 }
 
 fn shape(pts: &[(f32, f32)], color: Rgba, width: f32, fill: Option<Rgba>) -> Arc<Item> {
@@ -154,7 +171,7 @@ impl App {
     pub fn top_bar(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let t = look::theme(&ctx);
-        egui::Panel::top("tabs").exact_size(44.0).frame(Frame::new().fill(t.bar).inner_margin(Margin::symmetric(8, 4))).show(ui, |ui| {
+        egui::Panel::top("tabs").exact_size(52.0).frame(Frame::new().fill(t.bar).inner_margin(Margin::symmetric(8, 4))).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if look::tool(ui, ic::HOUSE, self.open.is_none(), &self.tip(Cmd::Library)).clicked() {
@@ -166,14 +183,14 @@ impl App {
                 let w = (room / self.tabs.len().max(1) as f32 - 4.0).clamp(64.0, 200.0);
                 for (i, tab) in self.tabs.iter().enumerate() {
                     let on = self.open == Some(i);
-                    let (r, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
                     let title = tab.title();
                     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &title));
                     let p = ui.painter().with_clip_rect(r);
                     p.rect_filled(r, 9.0, if on { t.soft } else if resp.hovered() { t.accent.gamma_multiply(0.08) } else { Color32::TRANSPARENT });
                     let c = look::COVERS[tab.nb.cover as usize % look::COVERS.len()];
                     p.rect_filled(Rect::from_center_size(r.left_center() + vec2(14.0, 0.0), vec2(8.0, 14.0)), 2.0, Color32::from_rgb(c[0], c[1], c[2]));
-                    p.with_clip_rect(r.with_max_x(r.right() - 28.0)).text(r.left_center() + vec2(26.0, 0.0), Align2::LEFT_CENTER, &title, FontId::proportional(13.5), t.ink);
+                    p.with_clip_rect(r.with_max_x(r.right() - 28.0)).text(r.left_center() + vec2(26.0, 0.0), Align2::LEFT_CENTER, &title, FontId::proportional(15.0), t.ink);
                     let x = Rect::from_center_size(r.right_center() - vec2(15.0, 0.0), vec2(22.0, 22.0));
                     let xr = ui.interact(x, resp.id.with("x"), Sense::click()).on_hover_text(self.tip(Cmd::CloseTab));
                     if xr.hovered() {
@@ -198,6 +215,9 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if look::tool(ui, ic::GEAR, self.settings, &self.tip(Cmd::Settings)).clicked() {
                         self.settings = !self.settings;
+                    }
+                    if look::tool(ui, if t.dark { ic::SUN } else { ic::MOON }, false, &self.tip(Cmd::Dark)).clicked() {
+                        self.cmd(&ctx, Cmd::Dark);
                     }
                     if self.restart {
                         if look::primary(ui, self.s.t("เปิดใหม่เพื่ออัปเดต", "Restart to update")).clicked() {
@@ -228,13 +248,13 @@ impl App {
         if !self.present {
             let f = Frame::new().fill(t.bar).inner_margin(Margin::symmetric(8, 3));
             if self.s.cfg.toolbar_bottom {
-                egui::Panel::bottom("tools").exact_size(84.0).frame(f).show(ui, |ui| {
+                egui::Panel::bottom("tools").exact_size(136.0).frame(f).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     self.option_row(ui);
                     self.tool_row(ui);
                 });
             } else {
-                egui::Panel::top("tools").exact_size(84.0).frame(f).show(ui, |ui| {
+                egui::Panel::top("tools").exact_size(136.0).frame(f).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     self.tool_row(ui);
                     self.option_row(ui);
@@ -259,9 +279,9 @@ impl App {
         let Some(tab) = self.open.and_then(|i| self.tabs.get(i)) else { return };
         let (undo, redo, marked) = (tab.hist.can_undo(), tab.hist.can_redo(), tab.nb.pages[tab.cur].bookmarked);
         ui.horizontal(|ui| {
-            ui.set_height(38.0);
+            ui.set_height(78.0);
             ui.spacing_mut().item_spacing.x = 2.0;
-            for (c, g, on) in [(Cmd::Sidebar, ic::SIDEBAR_SIMPLE, self.panel.is_some()), (Cmd::Find, ic::MAGNIFYING_GLASS, self.find.is_some()), (Cmd::Bookmark, ic::BOOKMARK_SIMPLE, marked)] {
+            for (c, g, on) in [(Cmd::Sidebar, ic::SIDEBAR_SIMPLE, self.panel.is_some())] {
                 if look::tool(ui, g, on, &self.tip(c)).clicked() {
                     run.push(c);
                 }
@@ -272,62 +292,94 @@ impl App {
                     run.push(c);
                 }
             }
-            let tools = [
-                (Cmd::Hand, Tool::Hand, ic::HAND),
-                (Cmd::Pen, Tool::Pen, ic::PEN_NIB),
-                (Cmd::Pencil, Tool::Pencil, ic::PENCIL_SIMPLE),
-                (Cmd::Highlighter, Tool::Highlighter, ic::HIGHLIGHTER),
-                (Cmd::Eraser, Tool::Eraser, ic::ERASER),
-                (Cmd::Lasso, Tool::Lasso, ic::LASSO),
-                (Cmd::Shape, Tool::Shape, ic::SHAPES),
-                (Cmd::Text, Tool::Text, ic::TEXT_T),
-                (Cmd::Image, Tool::Image, ic::IMAGE),
-                (Cmd::Elements, Tool::Elements, ic::STICKER),
-                (Cmd::Tape, Tool::Tape, ic::RECTANGLE),
-                (Cmd::Laser, Tool::Laser, ic::CURSOR_CLICK),
-            ];
-            let width = tools.len() as f32 * 38.0;
-            let mid = ui.max_rect().center().x - width / 2.0;
-            ui.add_space((mid - ui.cursor().left()).max(8.0));
-            for (c, tool, g) in tools {
-                let on = self.s.tool == tool;
-                let r = look::tool(ui, g, on, &self.tip(c));
-                if tool.sized() || tool == Tool::Tape {
-                    // The nib colour, right under the tool.
-                    let c = self.s.preset(tool).color;
-                    let b = Rect::from_center_size(r.rect.center_bottom() - vec2(0.0, 4.0), vec2(14.0, 2.5));
-                    ui.painter().rect_filled(b, 1.0, Color32::from_rgb(c[0], c[1], c[2]));
-                }
+            // As many big tools as fit; the others wait behind "More".
+            let all = TOOLS;
+            let room = ui.available_width() - 2.0 * 44.0 - if self.recorder.is_some() { 130.0 } else { 12.0 };
+            let w = (room / 8.0).clamp(56.0, 74.0);
+            let n = ((room / w) as usize).saturating_sub(1).clamp(7, all.len());
+            let shown = if n == all.len() { n } else { n.min(all.len() - 1) };
+            let used = (shown + (shown < all.len()) as usize) as f32 * (w + 2.0);
+            let mid = ui.max_rect().center().x - used / 2.0;
+            ui.add_space((mid - ui.cursor().left()).clamp(2.0, (ui.available_width() - used - 100.0).max(2.0)));
+            let dark = self.page_dark();
+            for (c, tool, th, en) in &all[..shown] {
+                let on = self.s.tool == *tool;
+                let ink = self.nib(*tool, dark);
+                let r = art::tile(ui, vec2(w, 76.0), on, self.s.t(th, en), &self.tip(*c), |p, r| art::tool(p, r, *tool, ink, on, &t));
                 if r.clicked() {
-                    run.push(c);
+                    run.push(*c);
                 }
+            }
+            if shown < all.len() {
+                let hidden = all[shown..].iter().find(|x| x.1 == self.s.tool);
+                let m = match hidden {
+                    Some((_, tool, th, en)) => {
+                        let ink = self.nib(*tool, dark);
+                        art::tile(ui, vec2(w, 76.0), true, self.s.t(th, en), self.s.t("เครื่องมืออื่น", "More tools"), |p, r| art::tool(p, r, *tool, ink, true, &t))
+                    }
+                    None => art::icon_tile(ui, vec2(w, 76.0), false, ic::SQUARES_FOUR, self.s.t("เพิ่มเติม", "More"), self.s.t("เครื่องมืออื่น", "More tools")),
+                };
+                Popup::menu(&m).show(|ui| {
+                    ui.horizontal(|ui| {
+                        for (c, tool, th, en) in &all[shown..] {
+                            let on = self.s.tool == *tool;
+                            let ink = self.nib(*tool, dark);
+                            if art::tile(ui, vec2(84.0, 84.0), on, self.s.t(th, en), &self.tip(*c), |p, r| art::tool(p, r, *tool, ink, on, &t)).clicked() {
+                                run.push(*c);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let m = look::tool(ui, ic::DOTS_THREE, false, self.s.t("เพิ่มเติม", "More"));
                 Popup::menu(&m).show(|ui| {
-                    for (c, g) in [
-                        (Cmd::Export, ic::EXPORT),
-                        (Cmd::Import, ic::DOWNLOAD_SIMPLE),
-                        (Cmd::Present, ic::PRESENTATION),
-                        (Cmd::Fullscreen, ic::ARROWS_OUT),
-                        (Cmd::Convert, ic::MAGIC_WAND),
-                        (Cmd::Math, ic::FUNCTION),
-                        (Cmd::Save, ic::CHECK),
-                    ] {
-                        if look::entry(ui, g, &self.tip(c)) {
-                            run.push(c);
+                    let size = vec2(98.0, 78.0);
+                    let mut extra = 0;
+                    Grid::new("more").spacing([4.0, 4.0]).show(ui, |ui| {
+                        let v = [
+                            (Some(Cmd::Find), ic::MAGNIFYING_GLASS, "ค้นหา", "Search"),
+                            (Some(Cmd::Bookmark), ic::BOOKMARK_SIMPLE, "คั่นหน้า", "Bookmark"),
+                            (Some(Cmd::Record), if self.recorder.is_some() { ic::STOP } else { ic::MICROPHONE }, "อัดเสียง", "Record"),
+                            (None, ic::NOTEBOOK, "เปลี่ยนกระดาษ", "Paper"),
+                            (Some(Cmd::Convert), ic::MAGIC_WAND, "แปลงข้อความ", "To text"),
+                            (Some(Cmd::Math), ic::FUNCTION, "แปลงสมการ", "To math"),
+                            (Some(Cmd::Import), ic::DOWNLOAD_SIMPLE, "นำเข้า", "Import"),
+                            (Some(Cmd::Export), ic::EXPORT, "ส่งออก", "Export"),
+                            (None, ic::PRINTER, "พิมพ์", "Print"),
+                            (Some(Cmd::Present), ic::PRESENTATION, "นำเสนอ", "Present"),
+                            (Some(Cmd::Fullscreen), ic::ARROWS_OUT, "เต็มจอ", "Full screen"),
+                            (None, ic::PENCIL_SIMPLE, "เปลี่ยนชื่อ", "Rename"),
+                        ];
+                        for (i, (c, g, th, en)) in v.into_iter().enumerate() {
+                            let name = self.s.t(th, en);
+                            let on = match c {
+                                Some(Cmd::Bookmark) => marked,
+                                Some(Cmd::Record) => self.recorder.is_some(),
+                                _ => false,
+                            };
+                            if art::icon_tile(ui, size, on, g, name, &c.map_or(name.to_string(), |c| self.tip(c))).clicked() {
+                                match c {
+                                    Some(c) => run.push(c),
+                                    None => extra = i,
+                                }
+                                ui.close();
+                            }
+                            if i % 4 == 3 {
+                                ui.end_row();
+                            }
                         }
-                    }
-                    if look::entry(ui, ic::PRINTER, self.s.t("พิมพ์…", "Print…")) {
-                        self.print(&ctx);
-                    }
-                    if look::entry(ui, ic::NOTEBOOK, self.s.t("เปลี่ยนกระดาษ…", "Change paper…")) {
-                        self.template_dlg = Some(NewDlg::default());
-                    }
-                    if look::entry(ui, ic::PENCIL_SIMPLE, self.s.t("เปลี่ยนชื่อสมุด…", "Rename notebook…"))
-                        && let Some(t) = self.open.and_then(|i| self.tabs.get(i))
-                    {
-                        self.lib.rename = Some((t.path.clone(), t.title()));
+                    });
+                    match extra {
+                        3 => self.template_dlg = Some(NewDlg::default()),
+                        8 => self.print(&ctx),
+                        11 => {
+                            if let Some(t) = self.open.and_then(|i| self.tabs.get(i)) {
+                                self.lib.rename = Some((t.path.clone(), t.title()));
+                            }
+                        }
+                        _ => {}
                     }
                     let h = self.s.cfg.horizontal;
                     if look::checkmark(ui, h, self.s.t("เลื่อนหน้าแนวนอน", "Scroll pages sideways")) {
@@ -340,8 +392,7 @@ impl App {
                 if look::tool(ui, ic::FILE_PLUS, false, &self.tip(Cmd::AddPage)).clicked() {
                     run.push(Cmd::AddPage);
                 }
-                let rec = look::tool(ui, if self.recorder.is_some() { ic::STOP } else { ic::MICROPHONE }, self.recorder.is_some(), &self.tip(Cmd::Record));
-                if rec.clicked() {
+                if self.recorder.is_some() && look::tool(ui, ic::STOP, true, &self.tip(Cmd::Record)).clicked() {
                     run.push(Cmd::Record);
                 }
                 if let Some((r, _)) = &self.recorder {
@@ -356,12 +407,24 @@ impl App {
         }
     }
 
+    /// Is the current page shown dark?
+    fn page_dark(&self) -> bool {
+        self.open.and_then(|i| self.tabs.get(i)).and_then(|t| t.nb.pages.get(t.cur)).is_some_and(|p| crate::render::page_dark(&p.bg, self.s.night))
+    }
+
+    /// Colour a tool writes in, as it will look on the page.
+    fn nib(&self, tool: Tool, dark: bool) -> Color32 {
+        let c = self.s.preset(tool).color;
+        let c = if matches!(tool, Tool::Highlighter | Tool::Tape) { c } else { crate::render::ink_on(c, dark) };
+        Color32::from_rgb(c[0], c[1], c[2])
+    }
+
     fn option_row(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let tool = self.s.tool;
         ui.horizontal(|ui| {
-            ui.set_height(38.0);
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.set_height(48.0);
+            ui.spacing_mut().item_spacing.x = 3.0;
             // Start the row at its measured centre from the previous frame.
             let id = ui.scope_id().with(("opt-w", tool.key()));
             let w: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
@@ -379,8 +442,10 @@ impl App {
     fn colors(&mut self, ui: &mut Ui, tool: Tool) {
         let mut p = self.s.preset(tool);
         let old = p;
+        let dark = self.page_dark();
         for (i, c) in self.s.cfg.colors.clone().into_iter().enumerate() {
-            let r = look::swatch(ui, c, p.color == c).on_hover_text(self.s.t("คลิกขวาเพื่อแก้สี", "Right-click to change this colour"));
+            let shown = if matches!(tool, Tool::Highlighter | Tool::Tape) { c } else { crate::render::ink_on(c, dark) };
+            let r = look::swatch(ui, shown, p.color == c).on_hover_text(self.s.t("คลิกขวาเพื่อแก้สี", "Right-click to change this colour"));
             if r.clicked() {
                 p.color = c;
             }
@@ -419,10 +484,10 @@ impl App {
         let max = if tool == Tool::Highlighter { 40.0 } else { 16.0 };
         for i in 0..3 {
             let on = (ws[i] - p.width).abs() < 0.01;
-            let (r, resp) = ui.allocate_exact_size(vec2(34.0, 36.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click());
             ui.painter().rect_filled(r.shrink(2.0), 8.0, if on { t.soft } else if resp.hovered() { t.accent.gamma_multiply(0.1) } else { Color32::TRANSPARENT });
-            let h = (ws[i] * if max > 20.0 { 0.45 } else { 1.3 }).clamp(1.2, 16.0);
-            ui.painter().rect_filled(Rect::from_center_size(r.center(), vec2(20.0, h)), h / 2.0, if on { t.accent } else { t.ink });
+            let h = (ws[i] * if max > 20.0 { 0.6 } else { 2.0 }).clamp(1.5, 20.0);
+            ui.painter().rect_filled(Rect::from_center_size(r.center(), vec2(26.0, h)), h / 2.0, if on { t.accent } else { t.ink });
             resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, format!("{:.1} pt", ws[i])));
             let resp = resp.on_hover_text(format!("{:.1} pt — {}", ws[i], self.s.t("คลิกซ้ำเพื่อปรับ", "click again to adjust")));
             if resp.clicked() && !on {
@@ -446,12 +511,22 @@ impl App {
     fn options(&mut self, ui: &mut Ui, tool: Tool) {
         let ctx = ui.ctx().clone();
         let t = look::theme(&ctx);
-        let chip = |ui: &mut Ui, on: bool, l: &str| ui.add(Button::selectable(on, l).min_size(vec2(0.0, 30.0))).clicked();
+        let chip = |ui: &mut Ui, on: bool, l: &str| ui.add(Button::selectable(on, l).min_size(vec2(0.0, 40.0))).clicked();
         match tool {
             Tool::Pen | Tool::Pencil | Tool::Highlighter | Tool::Shape => {
                 if tool == Tool::Pen {
                     for (b, th, en) in [(Brush::Fountain, "หมึกซึม", "Fountain"), (Brush::Ball, "ลูกลื่น", "Ball"), (Brush::Brush, "พู่กัน", "Brush")] {
-                        if chip(ui, self.s.pen_brush == b, self.s.t(th, en)) {
+                        let on = self.s.pen_brush == b;
+                        let c = self.nib(tool, self.page_dark());
+                        let (r, resp) = ui.allocate_exact_size(vec2(58.0, 44.0), Sense::click());
+                        let resp = resp.on_hover_text(self.s.t(th, en));
+                        let p = ui.painter();
+                        p.rect_filled(r.shrink(1.0), 10.0, if on { t.soft } else if resp.hovered() { t.accent.gamma_multiply(0.1) } else { Color32::TRANSPARENT });
+                        // The line as it will look, on a scrap of the paper it goes on.
+                        art::sample(p, Rect::from_center_size(r.center() - vec2(0.0, 7.0), vec2(38.0, 18.0)), b, if self.page_dark() == t.dark { c } else { t.ink });
+                        p.text(r.center_bottom() - vec2(0.0, 9.0), Align2::CENTER_CENTER, self.s.t(th, en), FontId::proportional(11.5), if on { t.accent } else { t.dim });
+                        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, self.s.t(th, en)));
+                        if resp.clicked() {
                             self.s.pen_brush = b;
                         }
                     }
@@ -460,6 +535,19 @@ impl App {
                 self.colors(ui, tool);
                 look::sep(ui);
                 self.widths(ui, tool);
+                if matches!(tool, Tool::Pen | Tool::Pencil) {
+                    look::sep(ui);
+                    let (neat, level) = (self.s.cfg.neat, self.s.cfg.level);
+                    let l = format!("{} {}", ic::MAGIC_WAND, self.s.t("สวยอัตโนมัติ", "Neat"));
+                    if ui.add(Button::selectable(neat, l).min_size(vec2(0.0, 40.0))).on_hover_text(self.s.t("หยุดเขียนครู่หนึ่ง แล้วตัวหนังสือ ตัวเลข สมการ และรูปเรขาคณิตจะสวยขึ้นเอง\nกด Ctrl+Z เพื่อเอาลายมือเดิมกลับ", "Pause for a moment and words, numbers, formulas and figures become neat.\nCtrl+Z brings your ink back")).clicked() {
+                        self.cmd(&ctx, Cmd::Neat);
+                    }
+                    let l = format!("{} {}", ic::ROWS, self.s.t("ตรงบรรทัด", "Level"));
+                    if ui.add(Button::selectable(level, l).min_size(vec2(0.0, 40.0))).on_hover_text(self.s.t("แสดงเส้นนำ และดึงตัวที่ลอยขึ้นหรือตกลงกลับมาอยู่ในบรรทัดเดียวกัน", "Shows a guide and brings letters that drift up or down back onto one line")).clicked() {
+                        self.s.cfg.level = !level;
+                        self.s.cfg_dirty = true;
+                    }
+                }
                 if tool == Tool::Shape {
                     look::sep(ui);
                     if chip(ui, self.s.shape_fill, self.s.t("ระบายพื้น", "Fill")) {
@@ -669,7 +757,7 @@ impl App {
         }
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for i in ids {
-                let [pw, ph] = tab.nb.pages[i].size;
+                let [pw, ph] = tab.nb.pages[i].extent();
                 let w = 168.0f32.min(210.0 * pw / ph);
                 let h = w * ph / pw;
                 let (cell, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h + 30.0), Sense::click_and_drag());
@@ -678,7 +766,7 @@ impl App {
                 }
                 tab.load(i);
                 let page = &tab.nb.pages[i];
-                let (id, rev) = (page.id, page.rev);
+                let (id, rev) = (page.id, page.rev * 2 + s.night as u64);
                 if let Some(rx) = tab.thumb_rx.get(&id)
                     && let Ok((r, img)) = rx.try_recv()
                 {
@@ -689,13 +777,14 @@ impl App {
                 // Refresh once the writer pauses, not after every stroke.
                 let stale = have.is_none_or(|x| x.0 != rev);
                 if stale && !tab.thumb_rx.contains_key(&id) && (have.is_none() || tab.changed.is_none()) && page.items.is_some() {
-                    let sc = Scene::of(page, &tab.assets);
+                    let mut sc = Scene::of(page, &tab.assets);
+                    sc.night = s.night;
                     let (c, px) = (ctx.clone(), w * ctx.pixels_per_point());
                     tab.thumb_rx.insert(id, s.pool.ask(move || c.request_repaint(), move || (rev, color_image(&sc.whole(px)))));
                 }
                 let r = Rect::from_min_size(pos2(cell.center().x - w / 2.0, cell.top() + 4.0), vec2(w, h));
                 let p = ui.painter();
-                p.rect_filled(r, 3.0, Color32::WHITE);
+                p.rect_filled(r, 3.0, if s.night { t.card } else { Color32::WHITE });
                 if let Some((_, tex)) = tab.thumbs.get(&id) {
                     p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 }
@@ -743,7 +832,7 @@ impl App {
         match op {
             Op::Go(i) => go = Some(i),
             Op::Insert(i) => {
-                tab.hist.edit_pages(&mut tab.nb, |n| n.pages.insert(i, Page::new(n.page_size, n.template.clone())));
+                tab.hist.edit_pages(&mut tab.nb, |n| n.pages.insert(i, n.blank()));
                 go = Some(i);
             }
             Op::Copy(i) => {
@@ -761,7 +850,7 @@ impl App {
                 tab.hist.edit_pages(&mut tab.nb, |n| {
                     n.pages.remove(i);
                     if n.pages.is_empty() {
-                        n.pages.push(Page::new(n.page_size, n.template.clone()));
+                        n.pages.push(n.blank());
                     }
                 });
                 go = Some(i.saturating_sub(1));
@@ -1007,8 +1096,39 @@ impl App {
         let ctx = ui.ctx().clone();
         let t = look::theme(&ctx);
         let ci = look::PAPER_COLORS.iter().position(|c| *c == d.color).unwrap_or(0) as u8;
+        ui.horizontal(|ui| {
+            for (endless, th, en, nth, nen) in [(false, "หน้ากระดาษ", "Pages", "เลื่อนสุดแล้วขึ้นหน้าใหม่ให้", "Scroll past the end for a new one"), (true, "ไม่รู้จบ", "Endless", "ขยายไปทางขวาและลงล่างได้เรื่อย ๆ", "Keeps growing right and down")] {
+                let on = d.endless == endless;
+                let (r, resp) = ui.allocate_exact_size(vec2(272.0, 64.0), Sense::click());
+                let p = ui.painter();
+                p.rect(r.shrink(1.0), 12.0, if on { t.soft } else { t.card }, epaint::Stroke::new(if on { 2.0 } else { 1.0 }, if on { t.accent } else { t.line }), StrokeKind::Inside);
+                let m = r.left_center() + vec2(34.0, 0.0);
+                let sheet = |c: Pos2, s: Vec2| {
+                    p.rect(Rect::from_center_size(c, s), 2.0, if t.dark { t.desk } else { Color32::WHITE }, epaint::Stroke::new(1.5, t.accent), StrokeKind::Inside);
+                };
+                if endless {
+                    sheet(m, vec2(38.0, 38.0));
+                    for v in [vec2(1.0, 0.0), vec2(0.0, 1.0)] {
+                        p.arrow(m - v * 4.0 + vec2(-4.0, -4.0) * (vec2(1.0, 1.0) - v), v * 19.0, epaint::Stroke::new(2.0, t.accent));
+                    }
+                } else {
+                    sheet(m + vec2(6.0, -4.0), vec2(28.0, 38.0));
+                    sheet(m + vec2(-4.0, 4.0), vec2(28.0, 38.0));
+                }
+                p.text(r.min + vec2(68.0, 21.0), Align2::LEFT_CENTER, self.s.t(th, en), FontId::proportional(17.0), t.ink);
+                p.text(r.min + vec2(68.0, 44.0), Align2::LEFT_CENTER, self.s.t(nth, nen), FontId::proportional(12.0), t.dim);
+                resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, self.s.t(th, en)));
+                if resp.clicked() {
+                    d.endless = endless;
+                    if endless && !d.paper.endless() {
+                        d.paper = Paper::Dotted;
+                    }
+                }
+            }
+        });
         Grid::new("papers").spacing([10.0, 8.0]).show(ui, |ui| {
-            for (n, k) in Paper::ALL.into_iter().enumerate() {
+            for (n, k) in Paper::ALL.into_iter().filter(|k| !d.endless || k.endless()).enumerate() {
+                let n = if d.endless { Paper::ALL.iter().position(|x| *x == k).unwrap_or(n) } else { n };
                 let tex = d.thumbs.entry((n as u8, ci)).or_insert_with(|| {
                     let pm = scene(vec![], Some(Background::Paper { kind: k, color: d.color }), [298.0, 392.0], PathBuf::new()).raster(0.6, [0.0; 2], 178, 235);
                     ctx.load_texture("paper", color_image(&pm), TextureOptions::LINEAR)
@@ -1025,7 +1145,7 @@ impl App {
                 if resp.clicked() {
                     d.paper = k;
                 }
-                if n % 6 == 5 {
+                if n % 6 == 5 && !d.endless {
                     ui.end_row();
                 }
             }
@@ -1036,6 +1156,9 @@ impl App {
                 if look::swatch(ui, c, d.color == c).clicked() {
                     d.color = c;
                 }
+            }
+            if d.endless {
+                return;
             }
             ui.add_space(14.0);
             ui.label(self.s.t("ขนาด", "Size"));
@@ -1086,7 +1209,7 @@ impl App {
             let (size, bg) = d.page();
             let name = if d.name.trim().is_empty() { self.s.t("สมุดไม่มีชื่อ", "Untitled").to_string() } else { d.name.clone() };
             let dir = self.lib.dir.clone();
-            self.create(&dir, &name, size, bg, d.cover);
+            self.create(&dir, &name, size, bg, d.cover, d.endless);
         } else if !cancel && !m.should_close() {
             self.new_dlg = Some(d);
         }
@@ -1122,7 +1245,7 @@ impl App {
             let (size, bg) = d.page();
             let cur = t.cur;
             if go != 1 {
-                (t.nb.template, t.nb.page_size) = (bg.clone(), size);
+                (t.nb.template, t.nb.page_size, t.nb.endless) = (bg.clone(), size, d.endless);
             }
             // PDF and image pages keep their picture unless changed on purpose.
             (0..t.nb.pages.len()).filter(|i| go == 1 && *i == cur || go == 2).for_each(|i| t.load(i));
@@ -1130,7 +1253,7 @@ impl App {
                 t.hist.edit_pages(&mut t.nb, |n| {
                     for (i, p) in n.pages.iter_mut().enumerate() {
                         if (go == 1 && i == cur || go == 2 && matches!(p.bg, Background::Paper { .. })) && p.items.is_some() {
-                            (p.bg, p.size) = (bg.clone(), size);
+                            (p.bg, p.size, p.endless) = (bg.clone(), size, d.endless);
                             p.set_items(p.items.clone().unwrap_or_default());
                         }
                     }
@@ -1190,7 +1313,7 @@ impl App {
         let before = (self.s.cfg.look, self.s.cfg.ui_scale);
         let snapshot = serde_json::to_string(&self.s.cfg).unwrap_or_default();
         Window::new(self.s.t("ตั้งค่า", "Settings")).open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.set_width(540.0);
+            ui.set_width(600.0);
             ui.horizontal(|ui| {
                 for (n, th, en) in [(0, "ทั่วไป", "General"), (1, "ปากกา", "Pen"), (2, "คีย์ลัด", "Shortcuts"), (3, "ตัวอ่านลายมือ", "Handwriting"), (4, "เกี่ยวกับ", "About")] {
                     let l = self.s.t(th, en);
@@ -1285,6 +1408,8 @@ impl App {
             ui.end_row();
         });
         ui.add_space(8.0);
+        ui.checkbox(&mut c.night_paper, l("โหมดมืด: ให้กระดาษมืดด้วย (ส่งออกยังเป็นกระดาษขาว)", "Dark mode: dark paper too (exports stay light)"));
+        ui.checkbox(&mut c.scroll_adds, l("เลื่อนเลยหน้าสุดท้ายเพื่อเพิ่มหน้าใหม่", "Scroll past the last page to add one"));
         ui.checkbox(&mut c.toolbar_bottom, l("วางแถบเครื่องมือไว้ด้านล่าง", "Toolbar at the bottom"));
         ui.checkbox(&mut c.horizontal, l("เลื่อนหน้าแนวนอน", "Scroll pages sideways"));
         if ui.checkbox(&mut c.tray, l("แสดงไอคอนในถาดระบบ", "Show an icon in the system tray")).changed() {
@@ -1315,6 +1440,19 @@ impl App {
         let pts: Vec<Pos2> = (0..=30).map(|i| i as f32 / 30.0).map(|x| pos2(r.left() + x * r.width(), r.bottom() - x.powf(c.pressure_curve) * r.height())).collect();
         ui.painter().line(pts, epaint::Stroke::new(2.0, t.accent));
         ui.add(Slider::new(&mut c.stabilize, 0.0..=0.9).text(l("ช่วยให้เส้นนิ่ง", "Stroke stabiliser")).fixed_decimals(2));
+        ui.checkbox(&mut c.scratch, l("ขีดฆ่าไปมาหลาย ๆ ที = ลบ", "Scratch back and forth to erase"));
+        ui.checkbox(&mut c.level, l("ช่วยให้เขียนตรงบรรทัด", "Keep writing level"));
+        ui.checkbox(&mut c.neat, l("สวยอัตโนมัติ: ตัวหนังสือ ตัวเลข สมการ รูปเรขาคณิต", "Neat writing: words, numbers, formulas, figures"));
+        ui.add_enabled(c.neat || c.level, Slider::new(&mut c.neat_after, 0.5..=4.0).text(l("วินาทีที่หยุดเขียนก่อนจัดให้", "seconds of rest before tidying")).fixed_decimals(1));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(l("ลายมือที่ใช้", "Handwriting style"));
+            for f in text::HAND_FONTS {
+                let rt = RichText::new(format!("สวยงาม Abc · {f}")).family(FontFamily::Name(f.into())).size(17.0);
+                if ui.add(Button::selectable(c.hand_font == f, rt)).clicked() {
+                    c.hand_font = f.into();
+                }
+            }
+        });
         ui.checkbox(&mut c.hold_to_shape, l("ค้างปากกาไว้เพื่อแปลงเป็นรูปทรง", "Hold still to turn a stroke into a shape"));
         ui.checkbox(&mut c.pen_only, l("เขียนด้วยปากกาเท่านั้น (เมาส์และนิ้วใช้เลื่อน)", "Only the pen writes (mouse and finger pan)"));
         for (i, name) in [l("ปุ่มล่างบนปากกา", "Lower pen button"), l("ปุ่มบนบนปากกา", "Upper pen button")].into_iter().enumerate() {

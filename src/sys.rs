@@ -51,6 +51,18 @@ pub struct Config {
     /// Exponent applied to pressure: below 1 is softer, above 1 firmer.
     pub pressure_curve: f32,
     pub hold_to_shape: bool,
+    /// Rubbing back and forth over ink erases it.
+    pub scratch: bool,
+    /// Bring drifting lines of writing back to one level.
+    pub level: bool,
+    /// Turn writing into neat handwriting, formulas and figures after a pause.
+    pub neat: bool,
+    /// Seconds without writing before that happens.
+    pub neat_after: f32,
+    /// Scrolling on past the last page adds one.
+    pub scroll_adds: bool,
+    /// With the dark theme, white paper is shown dark as well.
+    pub night_paper: bool,
     pub toolbar_bottom: bool,
     pub grid_view: bool,
     pub sort: u8,
@@ -85,6 +97,12 @@ impl Default for Config {
             stabilize: 0.3,
             pressure_curve: 0.8,
             hold_to_shape: true,
+            scratch: true,
+            level: true,
+            neat: true,
+            neat_after: 1.2,
+            scroll_adds: true,
+            night_paper: true,
             toolbar_bottom: false,
             grid_view: true,
             sort: 0,

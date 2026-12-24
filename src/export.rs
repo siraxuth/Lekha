@@ -164,7 +164,7 @@ pub fn pdf(pages: &[Page], pick: &[usize], assets: &Assets, title: &str) -> Resu
     let mut toc = Outline::new();
     let mut has_toc = false;
     for (n, p) in pick.iter().filter_map(|i| pages.get(*i)).enumerate() {
-        let Some(ps) = PageSettings::from_wh(p.size[0], p.size[1]) else { continue };
+        let Some(ps) = PageSettings::from_wh(p.extent()[0], p.extent()[1]) else { continue };
         if !p.heading.is_empty() {
             has_toc = true;
             toc.push_child(OutlineNode::new(p.heading.clone(), XyzDestination::new(n, Point::from_xy(0.0, 0.0))));
@@ -172,8 +172,9 @@ pub fn pdf(pages: &[Page], pick: &[usize], assets: &Assets, title: &str) -> Resu
         let mut page = doc.start_page_with(ps);
         let mut s = page.surface();
         let mut sink = PdfSink { s: &mut s, sh: &mut sh, assets };
-        render::background(&mut sink, &p.bg, p.size);
-        let dark = matches!(&p.bg, Background::Paper { color, .. } if render::is_dark(*color));
+        let [w, h] = p.extent();
+        render::background(&mut sink, &p.bg, [w, h], false, &Rect::new(0.0, 0.0, w, h));
+        let dark = render::page_dark(&p.bg, false);
         for it in p.items() {
             render::item(&mut sink, it, 4.0, dark);
         }
@@ -190,7 +191,7 @@ pub fn images(pages: &[Page], pick: &[usize], assets: &Arc<Assets>, dir: &Path, 
     let mut n = 0;
     for i in pick {
         let Some(p) = pages.get(*i) else { continue };
-        let pm = Scene::of(p, assets).whole((p.size[0] * 3.0).min(6000.0));
+        let pm = Scene::of(p, assets).whole((p.extent()[0] * 3.0).min(6000.0));
         crate::store::write_atomic(&dir.join(format!("{stem}-{:03}.png", i + 1)), &render::png(&pm))?;
         n += 1;
     }

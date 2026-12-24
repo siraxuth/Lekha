@@ -165,7 +165,7 @@ fn variable_outline(pts: &[[f32; 3]]) -> BezPath {
     path
 }
 
-fn seg_dist2(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+pub fn seg_dist2(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let l2 = dx * dx + dy * dy;
     let t = if l2 == 0.0 { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0) };

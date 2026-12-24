@@ -208,13 +208,16 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub id: Id,
+    /// The handwriting this was made from, so it can always be brought back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ink: Vec<Stroke>,
     #[serde(flatten)]
     pub kind: Kind,
 }
 
 impl Item {
     pub fn new(kind: Kind) -> Arc<Item> {
-        Arc::new(Item { id: new_id(), kind })
+        Arc::new(Item { id: new_id(), ink: vec![], kind })
     }
 
     pub fn bbox(&self) -> Rect {
@@ -258,6 +261,12 @@ impl Item {
             (x * cs - y * sn + o[0] + d[0], x * sn + y * cs + o[1] + d[1])
         };
         let avg = (sx.abs() * sy.abs()).sqrt();
+        for s in &mut self.ink {
+            for p in &mut s.pts {
+                (p.x, p.y) = f(p.x, p.y);
+            }
+            s.width *= avg;
+        }
         match &mut self.kind {
             Kind::Stroke(s) => {
                 for p in &mut s.pts {
@@ -297,6 +306,7 @@ impl Item {
 
     pub fn set_color(&mut self, col: Rgba) {
         let rgb = |c: &mut Rgba| c[..3].copy_from_slice(&col[..3]);
+        self.ink.iter_mut().for_each(|s| rgb(&mut s.color));
         match &mut self.kind {
             Kind::Stroke(s) => rgb(&mut s.color),
             Kind::Text(t) => rgb(&mut t.color),
@@ -324,6 +334,10 @@ pub enum Paper {
 }
 
 impl Paper {
+    /// Patterns that make sense without an edge.
+    pub fn endless(self) -> bool {
+        matches!(self, Paper::Blank | Paper::Ruled | Paper::RuledNarrow | Paper::Dotted | Paper::Grid | Paper::Graph)
+    }
     pub const ALL: [Paper; 12] = [
         Paper::Blank, Paper::Ruled, Paper::RuledNarrow, Paper::Dotted, Paper::Grid, Paper::Graph,
         Paper::Isometric, Paper::Cornell, Paper::Legal, Paper::Music, Paper::Todo, Paper::Weekly,
@@ -346,6 +360,9 @@ pub struct Page {
     pub bg: Background,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bookmarked: bool,
+    /// Has no right or bottom edge: `size` grows with what is written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub endless: bool,
     /// Outline entry shown in the sidebar.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub heading: String,
@@ -369,12 +386,26 @@ impl Page {
             size,
             bg,
             bookmarked: false,
+            endless: false,
             heading: String::new(),
             index: String::new(),
             items: Some(Arc::default()),
             dirty: true,
             rev: 1,
         }
+    }
+    /// Bottom right corner of what is on the page.
+    pub fn content_end(&self) -> [f32; 2] {
+        let b = self.items().iter().fold(Rect::EMPTY, |r, i| r.union(&i.bbox()));
+        [b.x1.max(0.0), b.y1.max(0.0)]
+    }
+    /// Size to print or export: an endless page ends a little after its content.
+    pub fn extent(&self) -> [f32; 2] {
+        if !self.endless {
+            return self.size;
+        }
+        let [x, y] = self.content_end();
+        [(x + 40.0).clamp(A4[0], 14_000.0), (y + 40.0).clamp(A4[1], 14_000.0)]
     }
     pub fn items(&self) -> &[Arc<Item>] {
         self.items.as_ref().map_or(&[], |v| v)
@@ -409,6 +440,9 @@ pub struct Notebook {
     pub last_page: usize,
     pub template: Background,
     pub page_size: [f32; 2],
+    /// New pages have no end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub endless: bool,
     #[serde(default)]
     pub recordings: Vec<Recording>,
     pub pages: Vec<Page>,
@@ -429,10 +463,17 @@ impl Notebook {
             cover,
             last_page: 0,
             page_size: size,
+            endless: false,
             recordings: vec![],
             pages: vec![Page::new(size, template.clone())],
             template,
         }
+    }
+    /// An empty page like the others in this notebook.
+    pub fn blank(&self) -> Page {
+        let mut p = Page::new(self.page_size, self.template.clone());
+        p.endless = self.endless;
+        p
     }
 }
 
@@ -472,6 +513,22 @@ impl History {
         let after = Arc::new(items);
         p.set_items(after.clone());
         self.push(Edit::Items { page: p.id, before, after });
+    }
+
+    /// Like `set_items`, but one undo step together with the previous change, if nothing happened since.
+    pub fn amend_items(&mut self, nb: &mut Notebook, page: usize, items: Vec<Arc<Item>>) {
+        let Some(p) = nb.pages.get_mut(page) else { return };
+        let now = p.items.clone().unwrap_or_default();
+        if let Some(Edit::Items { page, after, .. }) = self.undo.last_mut()
+            && *page == p.id
+            && Arc::ptr_eq(after, &now)
+        {
+            *after = Arc::new(items);
+            p.set_items(after.clone());
+            self.redo.clear();
+        } else {
+            self.set_items(nb, page, items);
+        }
     }
 
     /// Record a change made by `f` to the page list (add, delete, move, template...).
