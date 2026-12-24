@@ -1,0 +1,26 @@
+# Run `makepkg -si` in this folder of a source checkout.
+pkgname=lekha
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Handwriting notebook with pen pressure, PDF annotation and handwriting conversion"
+arch=(x86_64 aarch64)
+url="https://github.com/siraxuth/lekha"
+license=('MIT OR Apache-2.0')
+depends=(gcc-libs alsa-lib wayland libxkbcommon libglvnd xdg-desktop-portal)
+makedepends=(cargo)
+options=(!lto !debug)
+
+build() {
+    cd "$startdir/.."
+    cargo build --release --locked
+}
+
+package() {
+    cd "$startdir/.."
+    install -Dm755 target/release/lekha "$pkgdir/usr/bin/lekha"
+    install -Dm644 packaging/lekha.desktop -t "$pkgdir/usr/share/applications"
+    install -Dm644 packaging/lekha.xml -t "$pkgdir/usr/share/mime/packages"
+    install -Dm644 assets/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/lekha.svg"
+    install -Dm644 assets/icon-256.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/lekha.png"
+    install -Dm644 LICENSE-MIT THIRD-PARTY.md -t "$pkgdir/usr/share/licenses/lekha"
+}

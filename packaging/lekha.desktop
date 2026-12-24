@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Lekha
+GenericName=Handwriting notebook
+GenericName[th]=สมุดจดด้วยปากกา
+Comment=Write, annotate PDFs and convert handwriting
+Comment[th]=จดด้วยปากกา เขียนบน PDF และแปลงลายมือ
+Exec=lekha %F
+Icon=lekha
+Terminal=false
+Categories=Office;Education;
+Keywords=note;notebook;handwriting;pen;tablet;pdf;โน้ต;สมุด;
+MimeType=application/x-lekha;application/pdf;
+StartupWMClass=lekha
+Actions=quick;
+
+[Desktop Action quick]
+Name=Quick note
+Name[th]=โน้ตด่วน
+Exec=lekha --quick-note

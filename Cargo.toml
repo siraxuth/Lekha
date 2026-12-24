@@ -1,0 +1,75 @@
+[package]
+name = "lekha"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight handwriting notebook with pen pressure, PDF annotation and handwriting conversion"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard", "links", "accesskit"] }
+raw-window-handle = "0.6"
+log = "0.4"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+flate2 = "1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+vello_cpu = "0.4"
+harfrust = "0.15"
+skrifa = "0.49"
+hayro = "0.10"
+krilla = { version = "0.8.2", features = ["pdf"] }
+icu_segmenter = "2"
+ratex-parser = "0.1.16"
+ratex-layout = "0.1.16"
+ratex-types = "0.1.16"
+ratex-font = "0.1.16"
+epaint_default_fonts = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+hayro-cmap = "0.1"
+rten = { version = "0.28", features = ["mmap"] }
+rten-tensor = "0.28"
+rfd = "0.18"
+dirs = "6"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+sha2 = "0.10"
+cpal = "0.18"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+x11rb = { version = "0.14", features = ["xinput"] }
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = "0.29"
+winit = { version = "0.30", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = "0.3"
+block2 = "0.6"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.dev]
+opt-level = 1
+debug = 0
+[profile.dev.package."*"]
+opt-level = 1
+debug = 0
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+# panic stays "unwind": a malformed PDF must never take unsaved notes down with it.
