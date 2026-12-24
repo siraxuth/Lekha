@@ -261,7 +261,7 @@ pub enum Msg {
     Exported(Result<PathBuf, String>),
     Read { ticket: u64, res: Result<String, String> },
     /// Lines read in the background, ready to replace their ink.
-    Neat { nb: Id, page: Id, lines: Vec<crate::canvas::NeatLine> },
+    Neat { nb: Id, page: Id, lines: Vec<crate::canvas::Outcome> },
     Indexed { nb: Id, page: Id, text: String },
     Saved { path: PathBuf, failed: Option<(String, Vec<Id>)> },
     Update(Result<Option<Release>, String>, bool),
@@ -1026,7 +1026,7 @@ impl App {
     /// Tidy what was just written, once the pen has rested for a moment.
     fn neaten(&mut self, ctx: &Context) {
         let Some(t) = self.open.and_then(|i| self.tabs.get_mut(i)) else { return };
-        let want = self.s.cfg.neat && self.models.contains(&true);
+        let want = self.s.cfg.neat && (self.models.contains(&true) || !self.rec.hand().is_empty());
         if want && t.drawing() && !self.warmed {
             // The models take a moment to load; do it while the first word is being written.
             self.warmed = true;
@@ -1045,7 +1045,7 @@ impl App {
         self.model_used = Some(Instant::now());
         let (rec, tx, c, have, nb, font) = (self.rec.clone(), self.tx.clone(), ctx.clone(), self.models, t.nb.id, self.s.cfg.hand_font.clone());
         self.s.pool.run(move || {
-            let lines = job.rows.iter().filter_map(|r| r.read(&rec, have, &font, job.size)).collect();
+            let lines = job.rows.iter().map(|r| r.read(&rec, have, &job.want, &font, job.size)).collect();
             let _ = tx.send(Msg::Neat { nb, page: job.page, lines });
             c.request_repaint();
         });

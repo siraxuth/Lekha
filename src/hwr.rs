@@ -4,9 +4,12 @@
 //! * Math: TeXlet (AGPL-3.0 weights), fetched from its own page only if the user asks.
 
 use crate::{
+    assist,
+    hand::{self, Hand},
     model::*,
     render::{Assets, Scene, lock},
     text,
+    words::{self, Dict, Judged},
 };
 use rten::{Model, NodeId, Value, ValueOrView};
 use rten_tensor::{AsView, Layout as _, NdTensor, Tensor};
@@ -76,13 +79,22 @@ pub struct Recognizer {
     models: PathBuf,
     text: Mutex<Option<Arc<Net>>>,
     math: Mutex<Option<Arc<Net>>>,
+    hand: Mutex<Arc<Hand>>,
 }
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 impl Recognizer {
+    /// The writer's own letters, as they are now.
+    pub fn hand(&self) -> Arc<Hand> {
+        lock(&self.hand).clone()
+    }
+    pub fn set_hand(&self, h: Hand) {
+        *lock(&self.hand) = Arc::new(h);
+    }
+
     pub fn new(models: PathBuf) -> Arc<Self> {
-        Arc::new(Self { models, text: Mutex::default(), math: Mutex::default() })
+        Arc::new(Self { models, text: Mutex::default(), math: Mutex::default(), hand: Mutex::default() })
     }
 
     fn net(&self, w: What) -> Res<Arc<Net>> {
@@ -121,8 +133,11 @@ impl Recognizer {
             match w {
                 What::Text => {
                     let mut out = Vec::new();
+                    let hand = self.hand();
                     for l in lines(ink) {
-                        let s = read_line(&net, &l)?.0;
+                        let h = assist::letter(&l);
+                        let base = assist::baseline(&l, h).map_or_else(|| assist::path_bounds(&l).y1, |b| b.y((b.x0 + b.x1) / 2.0));
+                        let s = best_line(Some(&net), &hand, &l, h, base, &Want::ALL)?.map_or(String::new(), |r| r.text);
                         if !s.is_empty() {
                             out.push(s);
                         }
@@ -172,32 +187,160 @@ fn mathy(s: &str) -> bool {
     n(&thai) == 0 && words == 0 && (signs > 0 || digits > 0 || n(&|c: char| c.is_alphabetic()) > 0)
 }
 
+/// What writing may be turned into, and how strict to be about it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Want {
+    pub thai: bool,
+    pub latin: bool,
+    pub digits: bool,
+    pub math: bool,
+    /// 0: convert whatever looks sure, 1: only real words, 2: at least two of them.
+    pub strict: u8,
+}
+impl Want {
+    pub const ALL: Self = Self { thai: true, latin: true, digits: true, math: true, strict: 0 };
+    fn takes(&self, c: char) -> bool {
+        if thai(c) { self.thai } else if c.is_alphabetic() { self.latin } else if c.is_ascii_digit() { self.digits } else { true }
+    }
+}
+
+/// Share of the letters that must belong to words before a line counts as language.
+const KNOWN: f32 = 0.92;
+
+/// Read a line as text: what the general reader sees, what the writer's own letters say, and what
+/// makes words, weighed together. Returns the text, how sure it is, and what the word list says.
+fn best_line(net: Option<&Net>, hand: &Hand, ink: &[Arc<Item>], letter: f32, base: f32, want: &Want) -> Res<Option<Line>> {
+    let own = &hand.own;
+    let mut all: Vec<(String, f32, Option<f32>, Judged)> = vec![];
+    if let Some(net) = net {
+        for (s, p) in read_lines(net, ink, want, own)? {
+            let j = words::judge(&s, own);
+            all.push((s, p, None, j));
+        }
+    }
+    let mut trust = false;
+    if !hand.is_empty() {
+        let l = hand::Lines::new(ink, letter, base);
+        for a in &mut all {
+            a.2 = hand.fit(&l, &a.0);
+        }
+        if let Some(r) = hand.read(&l, |b| want.takes(words::letter(b))) {
+            log::debug!("own letters {r:?}");
+            trust = true;
+            if let Some(a) = all.iter_mut().find(|a| a.0.replace(' ', "") == r.text.replace(' ', "")) {
+                // Two readers that agree without knowing of each other are rarely both wrong.
+                a.1 = a.1.max(0.5).sqrt();
+            } else {
+                let j = words::judge(&r.text, own);
+                all.push((r.text, 0.0, Some(r.fit), j));
+            }
+        }
+    }
+    let score = |a: &(String, f32, Option<f32>, Judged)| {
+        let general = 2.2 * a.1.max(0.12).ln();
+        let ours = match a.2 {
+            Some(f) => -0.55 * f.min(9.0),
+            None if trust => -2.2,
+            None => 0.0,
+        };
+        general + ours - 0.12 * a.3.cost.min(14.0) - 3.0 * (1.0 - a.3.known)
+    };
+    let Some(a) = all.into_iter().max_by(|a, b| score(a).total_cmp(&score(b))) else { return Ok(None) };
+    log::debug!("text {a:?}");
+    let sure = match a.2 {
+        // Letters that match the writer's own make up for a doubtful general reading, and the other way round.
+        Some(f) if f < hand::ALIKE => a.1.max(0.97 - 0.075 * f),
+        Some(f) if a.1 < 0.97 => a.1 - 0.03 * (f - hand::ALIKE).min(8.0),
+        _ => a.1,
+    };
+    // Rare words strung together are more often a misreading than a sentence.
+    let odd = if want.strict > 0 { 0.15 * (a.3.cost - 2.5).clamp(0.0, 3.0) } else { 0.0 };
+    // Digits look alike to a reader that has never seen this hand; the writer's own samples settle it.
+    let number = a.2.is_some_and(|f| f < 2.2) && a.0.chars().any(|c| c.is_ascii_digit()) && a.0.chars().all(|c| c.is_ascii_digit() || " .,".contains(c));
+    let text = if number { a.0.replace(' ', "") } else { a.0 };
+    Ok(Some(Line { text, sure: sure - odd, known: a.3, number }))
+}
+
+struct Line {
+    text: String,
+    sure: f32,
+    known: Judged,
+    /// A number the writer's own digits vouch for.
+    number: bool,
+}
+
+/// Words, not a formula: a long run of letters outside any command.
+fn wordy(latex: &str) -> bool {
+    let (mut run, mut command) = (0, false);
+    for c in latex.chars().filter(|c| *c != ' ') {
+        match c {
+            '\\' => (run, command) = (0, true),
+            c if c.is_ascii_lowercase() => run += !command as u32,
+            c if c.is_ascii_uppercase() && command => {}
+            _ => (run, command) = (0, false),
+        }
+        if run >= 4 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Would this be a line someone meant to write?
+fn sensible(s: &str, j: &Judged, strict: u8) -> bool {
+    let digits = !s.is_empty() && !s.chars().any(char::is_alphabetic);
+    match strict {
+        0 => true,
+        1 => digits || j.known >= KNOWN,
+        _ => j.known >= KNOWN && j.words >= 2,
+    }
+}
+
 impl Recognizer {
     /// Read one line without knowing what it is.
-    pub fn guess(&self, ink: &[Arc<Item>], stacked: bool, have: [bool; 2]) -> Result<Seen, String> {
+    pub fn guess(&self, ink: &[Arc<Item>], stacked: bool, letter: f32, base: f32, have: [bool; 2], want: &Want) -> Result<Seen, String> {
         let go = || -> Res<Seen> {
-            let text = if have[0] && !stacked { Some(read_line(&*self.net(What::Text)?, ink)?) } else { None };
-            log::debug!("text {text:?}");
-            let plain = |t: &Option<(String, f32)>| match t {
-                Some((s, p)) if *p >= SURE_TEXT && !s.is_empty() => Seen::Text(s.clone()),
+            let hand = self.hand();
+            let text = if (have[0] || !hand.is_empty()) && !stacked && (want.thai || want.latin || want.digits) {
+                let net = if have[0] { Some(self.net(What::Text)?) } else { None };
+                best_line(net.as_deref(), &hand, ink, letter, base, want)?
+            } else {
+                None
+            };
+            let ok = |t: &Line| t.sure >= SURE_TEXT && t.text.chars().all(|c| want.takes(c)) && sensible(&t.text, &t.known, want.strict);
+            let plain = |t: &Option<Line>| match t {
+                Some(t) if ok(t) && !t.text.is_empty() => Seen::Text(t.text.clone()),
                 _ => Seen::Unsure,
             };
             // Clear words, or Thai, need no second opinion; a doubtful reading may still be a formula.
-            if !have[1] || text.as_ref().is_some_and(|t| mostly_thai(&t.0) || (t.1 >= SURE_TEXT && !mathy(&t.0))) {
+            if !have[1] || !(want.math || want.digits) || text.as_ref().is_some_and(|t| (want.thai && mostly_thai(&t.text)) || (ok(t) && (t.number || !mathy(&t.text)))) {
                 return Ok(plain(&text));
             }
             let (m, p) = read_math(&*self.net(What::Math)?, ink)?;
             let m = m.replace("\\limits", "");
             log::debug!("math {m} {p}");
-            // A formula that is only words means the reader lost its way.
             // A dot or a small ring by itself is a bullet or a point in a drawing.
             if ["^\\circ", "\\circ", "\\bullet", "\\cdot", "."].contains(&m.trim()) {
                 return Ok(Seen::Unsure);
             }
-            let odd = ["\\text", "\\mathrm", "\\begin", "\\operatorname", "\\mathbb", "\\mathcal"].iter().any(|x| m.contains(x));
+            // A formula that is only words means the reader lost its way.
+            let odd = ["\\text", "\\mathrm", "\\begin", "\\operatorname", "\\mathbb", "\\mathcal"].iter().any(|x| m.contains(x)) || want.strict > 0 && wordy(&m);
             if p >= SURE_MATH && !m.is_empty() && !odd && text::formula(&m).is_ok() {
                 // Lone digits look better in the handwriting font.
-                return Ok(if m.chars().all(|c| c.is_ascii_digit() || ".,".contains(c)) { Seen::Text(m) } else { Seen::Math(m) });
+                let number = m.chars().all(|c| c.is_ascii_digit() || ".,".contains(c));
+                if number && hand.knows(&m) {
+                    // The writer's own digits say something else: better to leave it alone.
+                    let l = hand::Lines::new(ink, letter, base);
+                    let own = hand.read(&l, |b| b.is_ascii_digit() || b == b'.' || b == b',');
+                    if own.is_some_and(|r| r.fit < hand::ALIKE && r.text.replace(' ', "") != m) {
+                        return Ok(Seen::Unsure);
+                    }
+                }
+                return Ok(match (number, want.digits, want.math) {
+                    (true, true, _) => Seen::Text(m),
+                    (false, _, true) => Seen::Math(m),
+                    _ => Seen::Unsure,
+                });
             }
             Ok(match plain(&text) {
                 // A single letter is easily misread; leave it alone unless both agree.
@@ -381,7 +524,35 @@ fn argmax(v: &Value) -> Res<(usize, f32)> {
     Ok((best, 1.0 / sum))
 }
 
+/// Every token's chance, and the likeliest ones allowed.
+fn chances(v: &Value, ban: &dyn Fn(usize) -> bool) -> Res<Vec<(usize, f32)>> {
+    let t: Tensor<f32> = v.clone().try_into()?;
+    let last = t.size(t.ndim() - 1);
+    let d = t.to_vec();
+    let row = &d[d.len() - last..];
+    let top = row.iter().copied().fold(f32::MIN, f32::max);
+    let sum: f32 = row.iter().map(|x| (x - top).exp()).sum();
+    let mut best: Vec<(usize, f32)> = vec![];
+    for (i, x) in row.iter().enumerate() {
+        // Shares are taken over all tokens: a reading forced away from the true letters must look doubtful.
+        if best.len() == 3 && *x <= best[2].1 || ban(i) {
+            continue;
+        }
+        let at = best.iter().position(|b| *x > b.1).unwrap_or(best.len());
+        best.insert(at, (i, *x));
+        best.truncate(3);
+    }
+    Ok(best.into_iter().map(|(i, x)| (i, (x - top).exp() / sum)).collect())
+}
+
+#[cfg(test)]
 fn read_line(net: &Net, ink: &[Arc<Item>]) -> Res<(String, f32)> {
+    Ok(read_lines(net, ink, &Want::ALL, &Dict::default())?.swap_remove(0))
+}
+
+/// Readings of a line, the plainest first. Where the reader hesitated, its second thoughts are
+/// followed as well, unless the first reading is beyond doubt.
+fn read_lines(net: &Net, ink: &[Arc<Item>], want: &Want, own: &Dict) -> Res<Vec<(String, f32)>> {
     const S: usize = 384;
     let g = picture(ink, S, 0.18, false, 1.0);
     let mut px = Vec::with_capacity(3 * S * S);
@@ -390,22 +561,47 @@ fn read_line(net: &Net, ink: &[Arc<Item>]) -> Res<(String, f32)> {
     }
     let x = NdTensor::from_data([1, 3, S, S], px);
     let hidden = run(&net.enc, vec![("pixel_values", x.into())], &["hidden"])?.remove(0);
-    let mut ids: Vec<i32> = vec![5];
-    let mut sure = Sure::default();
-    while ids.len() < 96 {
-        let t = NdTensor::from_data([1, ids.len()], ids.clone());
-        let l = run(&net.dec, vec![("ids", t.into()), ("hidden", (&hidden).into())], &["logits"])?;
-        let (n, p) = argmax(&l[0])?;
-        let n = n as i32;
-        sure.add(p);
-        // 6 ends the line. Endless repetition means the model has lost its place.
-        if n == 6 || (ids.len() > 8 && ids[ids.len() - 6..].iter().all(|i| *i == n)) {
-            break;
+    let ban = |i: usize| i != 6 && net.vocab.get(i).is_some_and(|w| w.chars().any(|c| !want.takes(c)));
+    // Follow the likeliest letters from a given start; note where others came close.
+    let follow = |mut ids: Vec<i32>, mut ps: Vec<f32>| -> Res<(Vec<i32>, Vec<f32>, Vec<(usize, i32, f32)>)> {
+        let mut forks = vec![];
+        while ids.len() < 96 {
+            let t = NdTensor::from_data([1, ids.len()], ids.clone());
+            let l = run(&net.dec, vec![("ids", t.into()), ("hidden", (&hidden).into())], &["logits"])?;
+            let c = chances(&l[0], &ban)?;
+            let Some(&(n, p)) = c.first() else { break };
+            forks.extend(c[1..].iter().filter(|x| x.1 > 0.04).map(|x| (ids.len(), x.0 as i32, x.1)));
+            ps.push(p);
+            // 6 ends the line. Endless repetition means the model has lost its place.
+            if n == 6 || (ids.len() > 8 && ids[ids.len() - 6..].iter().all(|i| *i == n as i32)) {
+                break;
+            }
+            ids.push(n as i32);
         }
-        ids.push(n);
+        Ok((ids, ps, forks))
+    };
+    let finish = |ids: &[i32], ps: &[f32]| {
+        let mut sure = Sure::default();
+        ps.iter().for_each(|p| sure.add(*p));
+        let s: String = ids[1..].iter().filter(|i| **i != 6).filter_map(|i| net.vocab.get(*i as usize)).map(String::as_str).collect();
+        (tidy(&s.replace('▁', " ")), sure.get())
+    };
+    let (ids, ps, mut forks) = follow(vec![5], vec![])?;
+    let mut out = vec![finish(&ids, &ps)];
+    if out[0].1 < 0.97 || words::judge(&out[0].0, own).known < KNOWN {
+        forks.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (at, id, p) in forks.into_iter().take(5) {
+            let (mut i, mut q) = (ids[..at].to_vec(), ps[..at - 1].to_vec());
+            i.push(id);
+            q.push(p);
+            let (i, q, _) = if id == 6 { (i, q, vec![]) } else { follow(i, q)? };
+            let r = finish(&i, &q);
+            if !out.iter().any(|o| o.0 == r.0) {
+                out.push(r);
+            }
+        }
     }
-    let s: String = ids[1..].iter().filter_map(|i| net.vocab.get(*i as usize)).map(String::as_str).collect();
-    Ok((tidy(&s.replace('▁', " ")), sure.get()))
+    Ok(out)
 }
 
 /// Confidence of a whole reading: the mean, pulled down by its weakest token.
@@ -555,18 +751,92 @@ pub mod sample {
     }
 
     pub fn write(s: &str, font: &str, x: f32, y: f32, size: f32) -> Vec<Arc<Item>> {
-        let t = Text { pos: [x, y], width: 9999.0, text: s.into(), font: font.into(), size, color: [0; 4], bold: false, underline: false, align: 0, fill: None };
         let mut p = vello_cpu::kurbo::BezPath::new();
+        each_glyph(s, font, x, y, size, |g| p.extend(g));
+        trace(&p, size * 0.07) // thick enough to close the outlines into solid strokes
+    }
+
+    fn each_glyph(s: &str, font: &str, x: f32, y: f32, size: f32, mut f: impl FnMut(vello_cpu::kurbo::BezPath)) {
+        use vello_cpu::kurbo::Affine;
+        let t = Text { pos: [x, y], width: 9999.0, text: s.into(), font: font.into(), size, color: [0; 4], bold: false, underline: false, align: 0, fill: None };
         for r in &text::layout(&t).runs {
             let k = size / text::FACES[r.face].upem;
             let mut cx = x + r.x;
             for g in &r.glyphs {
-                use vello_cpu::kurbo::Affine;
-                p.extend(Affine::translate(((cx + g.dx * k) as f64, (y + r.y - g.dy * k) as f64)) * Affine::scale(k as f64) * &*text::outline(r.face, g.id));
+                f(Affine::translate(((cx + g.dx * k) as f64, (y + r.y - g.dy * k) as f64)) * Affine::scale(k as f64) * &*text::outline(r.face, g.id));
                 cx += g.adv * k;
             }
         }
-        trace(&p, size * 0.07) // thick enough to close the outlines into solid strokes
+    }
+
+    /// Closer to a real pen: follow the middle of every stroke of the font.
+    pub fn pen(s: &str, font: &str, x: f32, y: f32, size: f32) -> Vec<Arc<Item>> {
+        let mut out = vec![];
+        each_glyph(s, font, x, y, size, |g| {
+            for l in middle(&g, size / 60.0) {
+                let pts = l.iter().map(|p| Pt { x: p[0], y: p[1], p: 0.5, t: 0 }).collect();
+                out.push(Item::new(Kind::Stroke(Stroke { brush: Brush::Ball, color: [0, 0, 0, 255], width: size * 0.06, fill: None, dashed: false, pts, at: 0 })));
+            }
+        });
+        out
+    }
+
+    /// Thin a shape to lines one step wide and walk along them.
+    fn middle(g: &vello_cpu::kurbo::BezPath, step: f32) -> Vec<Vec<[f32; 2]>> {
+        use vello_cpu::kurbo::{Point, Shape as _};
+        if g.elements().is_empty() {
+            return vec![];
+        }
+        let b = g.bounding_box();
+        let (w, h) = ((b.width() as f32 / step) as usize + 5, (b.height() as f32 / step) as usize + 5);
+        let at = |x: usize, y: usize| [b.x0 as f32 + (x as f32 - 2.0) * step, b.y0 as f32 + (y as f32 - 2.0) * step];
+        let mut m: Vec<bool> = (0..w * h).map(|i| { let p = at(i % w, i / w); g.winding(Point::new(p[0] as f64, p[1] as f64)) != 0 }).collect();
+        const AROUND: [(i32, i32); 8] = [(0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1)];
+        let near = |m: &[bool], i: usize| AROUND.map(|d| m.get((i as i32 + d.0 + d.1 * w as i32) as usize).copied().unwrap_or(false));
+        // Zhang and Suen's thinning.
+        loop {
+            let mut any = false;
+            for turn in 0..2 {
+                let gone: Vec<usize> = (w..w * (h - 1)).filter(|i| m[*i]).filter(|i| {
+                    let n = near(&m, *i);
+                    let count = n.iter().filter(|v| **v).count();
+                    let flips = (0..8).filter(|k| !n[*k] && n[(k + 1) % 8]).count();
+                    let (a, b) = if turn == 0 { (n[0] && n[2] && n[4], n[2] && n[4] && n[6]) } else { (n[0] && n[2] && n[6], n[0] && n[4] && n[6]) };
+                    (2..=6).contains(&count) && flips == 1 && !a && !b
+                }).collect();
+                any |= !gone.is_empty();
+                gone.into_iter().for_each(|i| m[i] = false);
+            }
+            if !any {
+                break;
+            }
+        }
+        let mut out: Vec<Vec<[f32; 2]>> = vec![];
+        while let Some(first) = (0..w * h).filter(|i| m[*i]).min_by_key(|i| (near(&m, *i).iter().filter(|v| **v).count() != 1, i % w + i / w)) {
+            let (mut i, mut line, mut dir) = (first, vec![], (0.0, 0.0));
+            loop {
+                m[i] = false;
+                line.push(at(i % w, i / w));
+                // Go on as straight as possible.
+                let n = near(&m, i);
+                let score = |d: (i32, i32)| (d.0 as f32 * dir.0 + d.1 as f32 * dir.1) / (d.0 as f32).hypot(d.1 as f32);
+                let Some(d) = (0..8).filter(|k| n[*k]).map(|k| AROUND[k]).max_by(|a, b| score(*a).total_cmp(&score(*b))) else { break };
+                dir = (dir.0 * 0.7 + d.0 as f32, dir.1 * 0.7 + d.1 as f32);
+                i = (i as i32 + d.0 + d.1 * w as i32) as usize;
+            }
+            let long = line.len();
+            let soft: Vec<[f32; 2]> = (0..long).map(|k| {
+                let r = 2.min(k).min(long - 1 - k);
+                let v = &line[k - r..=k + r];
+                [v.iter().map(|p| p[0]).sum::<f32>() / v.len() as f32, v.iter().map(|p| p[1]).sum::<f32>() / v.len() as f32]
+            }).collect();
+            // Crumbs where lines meet are not strokes, but a dot is.
+            let apart = |q: &[f32; 2]| !out.iter().flatten().any(|o: &[f32; 2]| (o[0] - q[0]).hypot(o[1] - q[1]) < 4.0 * step);
+            if long > 5 || soft.iter().all(apart) && !soft.is_empty() {
+                out.push(if long < 2 { vec![soft[0], [soft[0][0] + step, soft[0][1]]] } else { soft });
+            }
+        }
+        out
     }
 }
 
@@ -642,18 +912,18 @@ pub mod tests {
         for (s, amount) in [("สวัสดีครับ", 0.0), ("วันนี้เรียนฟิสิกส์", 1.5), ("พลังงานจลน์", 2.0), ("hello world", 1.0), ("12345", 1.0), ("2x+5=9", 1.0), ("asdkjhq", 3.0), ("สวัสดี", 9.0)] {
             let t = std::time::Instant::now();
             let v = shaky(s, "Mali", amount);
-            println!("{s} ±{amount} -> {:?} {:?} in {:?}", read_line(&r.net(What::Text).unwrap(), &v).unwrap(), r.guess(&v, false, [true; 2]).unwrap(), t.elapsed());
+            println!("{s} ±{amount} -> {:?} {:?} in {:?}", read_line(&r.net(What::Text).unwrap(), &v).unwrap(), r.guess(&v, false, assist::letter(&v), 70.0, [true; 2], &Want { strict: 1, ..Want::ALL }).unwrap(), t.elapsed());
         }
         for want in ["\\frac{a}{b}", "x^{2}+y^{2}=z^{2}", "\\sqrt{x+1}", "\\int_{0}^{1}x^{2}dx", "F=ma", "v^{2}=u^{2}+2as"] {
             let f = text::formula(want).unwrap();
             let ink = trace(&(vello_cpu::kurbo::Affine::scale(40.0) * &f.path), 1.0);
             let h = crate::assist::letter(&ink);
-            println!("{want} -> {:?} {:?}", r.guess(&ink, crate::assist::stacked(&ink, h), [true; 2]).unwrap(), read_math(&r.net(What::Math).unwrap(), &ink).unwrap());
+            println!("{want} -> {:?} {:?}", r.guess(&ink, crate::assist::stacked(&ink, h), h, 0.0, [true; 2], &Want::ALL).unwrap(), read_math(&r.net(What::Math).unwrap(), &ink).unwrap());
         }
-        assert_eq!(r.guess(&shaky("สวัสดีครับ", "Mali", 0.0), false, [true; 2]).unwrap(), Seen::Text("สวัสดีครับ".into()));
+        assert_eq!(r.guess(&shaky("สวัสดีครับ", "Mali", 0.0), false, 16.0, 70.0, [true; 2], &Want { strict: 1, ..Want::ALL }).unwrap(), Seen::Text("สวัสดีครับ".into()));
         let f = text::formula("x^{2}+y^{2}=z^{2}").unwrap();
         let ink = trace(&(vello_cpu::kurbo::Affine::scale(40.0) * &f.path), 1.0);
-        assert_eq!(r.guess(&ink, false, [true; 2]).unwrap(), Seen::Math("x^{2}+y^{2}=z^{2}".into()));
+        assert_eq!(r.guess(&ink, false, 16.0, 0.0, [true; 2], &Want::ALL).unwrap(), Seen::Math("x^{2}+y^{2}=z^{2}".into()));
     }
 
     #[test]
@@ -699,5 +969,87 @@ pub mod tests {
         let b = crate::ink::bounds(&ink);
         let t = place(What::Text, "สวัสดี", &ink, "Mali", [0, 0, 0, 255])[0].bbox();
         assert!((t.w() / b.w() - 1.0).abs() < 0.6 && (t.x0 - b.x0).abs() < 1.0, "{t:?} {b:?}");
+    }
+
+    /// Three simulated writers, before and after showing their letters. Run by hand, see RELEASING.md.
+    fn measure(font: &str) {
+        let d = dirs::data_dir().unwrap().join("lekha/models");
+        let r = Recognizer::new(d);
+        let text = ["เราไปโรงเรียนทุกวัน", "ฝนตกหนักมาก", "ต้นไม้ใหญ่", "ส่งงานพรุ่งนี้", "น้ำแข็งละลาย", "ประวัติศาสตร์ไทย", "อ่านหนังสือสอบ", "สมการเชิงเส้น", "good morning", "linear equation", "the water is cold", "chemistry", "1945", "3.14"];
+        let noise = ["กฟหด", "ฌฮญ", "xqzk", "bvkw", "ผปแ", "ทฝฟ"];
+        let math = ["x^2+5x+6=0", "\\frac{a}{b}+c", "y=2x+3"];
+        let hand = hand::tests::trained(font, 1.6);
+        for (name, h, strict) in [("before 0.3", None, 0), ("words", None, 1), ("calibrated", Some(hand), 1)] {
+            if std::env::var("ONLY").is_ok_and(|o| o != name) {
+                continue;
+            }
+            r.set_hand(h.unwrap_or_default());
+            let (mut right, mut wrong, mut said) = (0, 0, 0);
+            let t = std::time::Instant::now();
+            for (n, s) in text.iter().chain(&noise).enumerate() {
+                let ink = hand::tests::person(s, font, 500 + n as u32, 1.6);
+                let l = assist::letter(&ink);
+                let base = assist::baseline(&ink, l).map_or(70.0, |b| b.y(b.x0));
+                let got = r.guess(&ink, false, l, base, [true; 2], &Want { strict, ..Want::ALL }).unwrap();
+                let is = n < text.len();
+                match &got {
+                    Seen::Text(g) if is && g == s => right += 1,
+                    Seen::Unsure => {}
+                    _ if is => wrong += 1,
+                    _ => said += 1,
+                }
+                println!("  {font} {name}: {s} -> {got:?}");
+            }
+            let spent = t.elapsed().as_secs_f32() / (text.len() + noise.len()) as f32;
+            let mut m = 0;
+            for s in math {
+                let f = text::formula(s).unwrap();
+                
+                let ink = trace(&(vello_cpu::kurbo::Affine::scale(30.0) * &f.path), 1.0);
+                let h = assist::letter(&ink);
+                let base = assist::path_bounds(&ink).y1;
+                let got = r.guess(&ink, assist::stacked(&ink, h), h, base, [true; 2], &Want { strict, ..Want::ALL }).unwrap();
+                println!("  {font} {name}: {s} -> {got:?}");
+                m += matches!(got, Seen::Math(_)) as u32;
+            }
+            println!("== {font} {name}: right {right}, wrong {wrong}, left alone {} of {}; nonsense converted {said} of {}; formulas {m} of {}; {spent:.2} s a line", text.len() - right - wrong, text.len(), noise.len(), math.len());
+        }
+    }
+    #[test]
+    #[ignore]
+    fn measure_a() {
+        measure("Mali");
+    }
+    #[test]
+    #[ignore]
+    fn measure_b() {
+        measure("Sriracha");
+    }
+    #[test]
+    #[ignore]
+    fn measure_c() {
+        measure("Itim");
+    }
+
+    #[test]
+    #[ignore]
+    fn peek() {
+        let r = Recognizer::new(dirs::data_dir().unwrap().join("lekha/models"));
+        let net = r.net(What::Text).unwrap();
+        let pics = std::env::var("PICS").ok();
+        for font in ["Mali", "Sriracha", "Itim"] {
+            for amount in [0.0, 0.8, 1.6] {
+                for s in ["ฝนตกหนักมาก", "good morning"] {
+                    let ink = hand::tests::person(s, font, 500, amount);
+                    let t = std::time::Instant::now();
+                    let v = read_lines(&net, &ink, &Want::ALL, &Dict::default()).unwrap();
+                    println!("{font} {amount} {:?} {v:?}", t.elapsed());
+                    if let Some(d) = &pics {
+                        let g = picture(&ink, 384, 0.18, false, 1.0);
+                        image::GrayImage::from_raw(384, 384, g.iter().map(|v| (v * 255.0) as u8).collect()).unwrap().save(format!("{d}/{font}{amount}{}.png", s.len())).unwrap();
+                    }
+                }
+            }
+        }
     }
 }

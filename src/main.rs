@@ -7,6 +7,7 @@ mod audio;
 mod canvas;
 mod editor;
 mod export;
+mod hand;
 mod hwr;
 mod icons;
 mod ink;
@@ -19,6 +20,7 @@ mod store;
 mod sys;
 mod text;
 mod ui;
+mod words;
 
 use eframe::egui;
 

@@ -57,6 +57,14 @@ pub struct Config {
     pub level: bool,
     /// Turn writing into neat handwriting, formulas and figures after a pause.
     pub neat: bool,
+    /// What may be converted.
+    pub conv_thai: bool,
+    pub conv_latin: bool,
+    pub conv_digits: bool,
+    pub conv_math: bool,
+    pub conv_figures: bool,
+    /// 0: whatever looks sure, 1: only real words, 2: at least two of them.
+    pub strict: u8,
     /// Seconds without writing before that happens.
     pub neat_after: f32,
     /// Scrolling on past the last page adds one.
@@ -100,6 +108,12 @@ impl Default for Config {
             scratch: true,
             level: true,
             neat: true,
+            conv_thai: true,
+            conv_latin: true,
+            conv_digits: true,
+            conv_math: true,
+            conv_figures: true,
+            strict: 1,
             neat_after: 1.2,
             scroll_adds: true,
             night_paper: true,

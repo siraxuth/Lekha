@@ -3,7 +3,7 @@
 use crate::{
     assist,
     app::{Shared, Tool},
-    hwr::What,
+    hwr::{Want, What},
     icons as ic,
     ink::{self, Smoother},
     model::{self, A4, Background, Brush, History, Id, Item, Items, Kind, Notebook, Pt, Rgba, Stroke, Tape, Text, now_ms},
@@ -148,6 +148,8 @@ pub struct Tab {
     /// Strokes written since the last tidy-up, with their page.
     pending: Vec<(Id, Id)>,
     pen_up: Instant,
+    /// Writing that made no sense yet; more may be added to it.
+    left: Vec<(Id, Vec<Arc<Item>>)>,
     /// The line being written on.
     guide: Option<Guide>,
     /// Latest plain strokes, for spotting repeated strikes.
@@ -181,12 +183,17 @@ pub struct Row {
     /// Where the result starts, when it continues an earlier one.
     at: Option<P>,
     before: Option<Kind>,
+    /// The latest strokes by themselves, in case they make no sense with what stands beside them.
+    alone: Option<Box<Row>>,
 }
 pub struct NeatJob {
     pub page: Id,
     pub rows: Vec<Row>,
     pub size: Option<f32>,
+    pub want: Want,
 }
+/// What became of a line: its neat form, or the ink that could not be read.
+pub type Outcome = Result<NeatLine, Vec<Arc<Item>>>;
 pub struct NeatLine {
     src: Vec<Arc<Item>>,
     area: model::Rect,
@@ -194,9 +201,13 @@ pub struct NeatLine {
 }
 
 impl Row {
-    pub fn read(&self, rec: &crate::hwr::Recognizer, have: [bool; 2], font: &str, size: Option<f32>) -> Option<NeatLine> {
+    pub fn read(&self, rec: &crate::hwr::Recognizer, have: [bool; 2], want: &Want, font: &str, size: Option<f32>) -> Outcome {
+        self.reading(rec, have, want, font, size).or_else(|| self.alone.as_ref()?.reading(rec, have, want, font, size)).ok_or_else(|| self.src.clone())
+    }
+
+    fn reading(&self, rec: &crate::hwr::Recognizer, have: [bool; 2], want: &Want, font: &str, size: Option<f32>) -> Option<NeatLine> {
         use crate::hwr::Seen;
-        let seen = rec.guess(&self.ink, self.stacked, have).unwrap_or_else(|e| {
+        let seen = rec.guess(&self.ink, self.stacked, self.letter, self.base, have, want).unwrap_or_else(|e| {
             log::warn!("reading: {e}");
             Seen::Unsure
         });
@@ -259,6 +270,7 @@ impl Tab {
             view: Rect::NOTHING,
             pending: vec![],
             pen_up: Instant::now(),
+            left: vec![],
             guide: None,
             quick: vec![],
             over: 0.0,
@@ -1346,7 +1358,7 @@ impl Tab {
 
         // Drawings first.
         let mut rest = vec![];
-        if s.cfg.neat {
+        if s.cfg.neat && s.cfg.conv_figures {
             let mut lines: Vec<(Id, [P; 2])> = vec![];
             for i in &ink {
                 let Kind::Stroke(st) = &i.kind else { continue };
@@ -1424,13 +1436,35 @@ impl Tab {
 
         let size = self.last_size.filter(|l| l.0 == id).map(|l| l.1);
         let rows = rows.into_iter().map(|(r, base, lh, flat)| self.join_row(page, r, base, lh, flat)).collect();
-        Some(NeatJob { page: id, rows, size })
+        let c = &s.cfg;
+        let want = Want { thai: c.conv_thai, latin: c.conv_latin, digits: c.conv_digits, math: c.conv_math, strict: c.strict };
+        Some(NeatJob { page: id, rows, size, want })
     }
 
     /// If this ink continues a word or formula that was already made neat, read both together.
-    fn join_row(&self, page: usize, ink: Vec<Arc<Item>>, base: f32, letter: f32, stacked: bool) -> Row {
-        let b = assist::path_bounds(&ink);
-        let mut row = Row { src: ink.clone(), ink, base, letter, stacked, at: None, before: None };
+    fn join_row(&self, page: usize, mut ink: Vec<Arc<Item>>, base: f32, mut letter: f32, mut stacked: bool) -> Row {
+        let mut b = assist::path_bounds(&ink);
+        let mut alone = None;
+        // Half a word that made no sense may be complete now.
+        for (_, l) in self.left.iter().filter(|l| l.0 == self.nb.pages[page].id) {
+            let items = self.nb.pages[page].items();
+            let there: Vec<_> = l.iter().filter(|o| items.iter().any(|i| Arc::ptr_eq(i, o)) && !ink.iter().any(|i| i.id == o.id)).cloned().collect();
+            if there.is_empty() || there.len() + ink.len() > 120 {
+                continue;
+            }
+            let o = assist::path_bounds(&there);
+            let gap = (b.x0 - o.x1).max(o.x0 - b.x1);
+            if gap < 2.5 * letter && b.y0 < o.y1 && b.y1 > o.y0 && (o.y1 - b.y1).abs() < 1.5 * letter {
+                if gap > 0.8 * letter {
+                    alone = Some(Box::new(Row { src: ink.clone(), ink: ink.clone(), base, letter, stacked, at: None, before: None, alone: None }));
+                }
+                ink.extend(there);
+                b = assist::path_bounds(&ink);
+                letter = assist::letter(&ink);
+                stacked = assist::stacked(&ink, letter);
+            }
+        }
+        let mut row = Row { src: ink.clone(), ink, base, letter, stacked, at: None, before: None, alone };
         let hit = self.nb.pages[page].items().iter().filter(|i| !i.ink.is_empty()).find_map(|i| {
             let (r, line, reach) = match &i.kind {
                 Kind::Text(t) => {
@@ -1469,9 +1503,20 @@ impl Tab {
     }
 
     /// Put finished readings on the page, unless the writer has moved on in the same place.
-    pub fn neat_done(&mut self, page: Id, lines: Vec<NeatLine>) {
+    pub fn neat_done(&mut self, page: Id, lines: Vec<Outcome>) {
         let Some(k) = self.nb.pages.iter().position(|p| p.id == page && p.items.is_some()) else { return };
         for l in lines {
+            let l = match l {
+                Ok(l) => l,
+                Err(mut ink) => {
+                    ink.retain(|i| matches!(i.kind, Kind::Stroke(_)));
+                    self.left.retain(|o| o.0 != page || !o.1.iter().any(|a| ink.iter().any(|b| a.id == b.id)));
+                    self.left.push((page, ink));
+                    let n = self.left.len().saturating_sub(12);
+                    self.left.drain(..n);
+                    continue;
+                }
+            };
             if !l.src.iter().all(|o| self.nb.pages[k].items().iter().any(|i| Arc::ptr_eq(i, o))) {
                 continue; // undone, erased or changed meanwhile
             }
