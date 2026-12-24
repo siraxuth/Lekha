@@ -54,6 +54,7 @@ impl Script {
                 let ok = match rest {
                     "converted" => app.convert.as_ref().is_some_and(|c| c.ready()),
                     "saved" => app.tabs.iter().all(|t| t.changed.is_none()),
+                    "reading" => app.neat_busy(),
                     "neat" => app.tabs.iter().all(|t| !t.waiting()) && !app.neat_busy(),
                     "indexed" => app.tabs.iter().all(|t| t.to_index.is_empty() && t.changed.is_none()) && !app.indexing(),
                     _ => true,
@@ -151,6 +152,14 @@ impl Script {
                 self.input.push_back(vec![Event::PointerMoved(pos2(500.0, 500.0))]);
                 for _ in 0..nums.get(1).map_or(1, |n| *n as usize) {
                     self.input.push_back(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, nums[0]), phase: TouchPhase::Move, modifiers: Modifiers::NONE, source: MouseWheelSource::Unknown }]);
+                }
+            }
+            "strokes" => {
+                if let Some(t) = app.open.and_then(|i| app.tabs.get(i)) {
+                    for i in t.nb.pages[t.cur].items().iter().filter(|i| matches!(i.kind, crate::model::Kind::Stroke(_))) {
+                        let b = crate::assist::path_box(i);
+                        println!("  {rest} stroke {:.0},{:.0} {:.0}x{:.0} ink {}", b.x0, b.y0, b.w(), b.h(), i.ink.len());
+                    }
                 }
             }
             "items" => {

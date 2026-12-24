@@ -306,6 +306,24 @@ pub fn letter(v: &[Arc<Item>]) -> f32 {
     median(&mut h).clamp(5.0, 220.0)
 }
 
+/// Letter height of writing so large that it could be taken for drawings: several strokes of
+/// like height side by side.
+pub fn large_letters(v: &[Arc<Item>]) -> Option<f32> {
+    let mut b: Vec<Rect> = v.iter().filter(|i| stroke(i).is_some()).map(|i| path_box(i)).collect();
+    let m = median(&mut b.iter().map(|r| r.h()).collect::<Vec<_>>());
+    b.retain(|r| (0.5 * m..1.7 * m).contains(&r.h()) && r.w() < 2.5 * m);
+    b.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let mid = |r: &Rect| (r.y0 + r.y1) / 2.0;
+    let apart = b.windows(2).all(|w| w[1].x0 > (w[0].x0 + w[0].x1) / 2.0 && (mid(&w[0]) - mid(&w[1])).abs() < 0.6 * m);
+    (b.len() >= 3 && b.len() * 2 > v.len() && apart).then_some(m)
+}
+
+/// Part of a drawing rather than of writing whose letters are this high.
+pub fn drawn(i: &Item, letter: f32) -> bool {
+    let b = path_box(i);
+    b.h() > 3.2 * letter || (b.w() > 7.0 * letter && b.h() > 0.12 * b.w().min(12.0 * letter)) || b.w() > 30.0 * letter
+}
+
 /// Where a line of writing sits: `y = at + slope * (x - x0)`.
 #[derive(Clone, Copy, Debug)]
 pub struct Base {
@@ -322,6 +340,9 @@ impl Base {
 }
 
 fn median(v: &mut [f32]) -> f32 {
+    if v.is_empty() {
+        return 0.0;
+    }
     v.sort_by(f32::total_cmp);
     let n = v.len();
     if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }

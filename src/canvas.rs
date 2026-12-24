@@ -172,7 +172,8 @@ struct Guide {
 
 /// One line of ink to be read, and what it will replace.
 pub struct Row {
-    ids: Vec<Id>,
+    /// The very items on the page; the result only counts while they are there unchanged.
+    src: Vec<Arc<Item>>,
     ink: Vec<Arc<Item>>,
     base: f32,
     letter: f32,
@@ -187,7 +188,7 @@ pub struct NeatJob {
     pub size: Option<f32>,
 }
 pub struct NeatLine {
-    ids: Vec<Id>,
+    src: Vec<Arc<Item>>,
     area: model::Rect,
     new: Arc<Item>,
 }
@@ -215,7 +216,7 @@ impl Row {
             i.transform([0.0; 2], 1.0, 1.0, 0.0, [d, 0.0]);
         }
         i.ink = self.ink.iter().filter_map(|i| if let Kind::Stroke(s) = &i.kind { Some(s.clone()) } else { None }).collect();
-        Some(NeatLine { ids: self.ids.clone(), area: assist::path_bounds(&self.ink), new })
+        Some(NeatLine { src: self.src.clone(), area: assist::path_bounds(&self.ink), new })
     }
 }
 
@@ -1341,7 +1342,7 @@ impl Tab {
             if i.ink.is_empty() { vec![i.clone()] } else { i.ink.iter().map(|s| Item::new(Kind::Stroke(s.clone()))).collect() }
         }).filter(|i| matches!(&i.kind, Kind::Stroke(s) if !matches!(s.brush, Brush::Shape | Brush::Highlighter))).collect();
         let small: Vec<_> = near.iter().filter(|i| { let b = assist::path_box(i); b.w().max(b.h()) < 60.0 }).cloned().collect();
-        let h = if small.is_empty() { 18.0 } else { assist::letter(&small) };
+        let h = if small.is_empty() { assist::large_letters(&ink).unwrap_or(18.0) } else { assist::letter(&small) };
 
         // Drawings first.
         let mut rest = vec![];
@@ -1387,6 +1388,8 @@ impl Tab {
         } else {
             rest = ink.clone();
         }
+        // Curves and sketches are neither levelled nor read.
+        rest.retain(|i| !assist::drawn(i, h));
 
         let mut rows = vec![];
         for r in assist::rows(&rest) {
@@ -1410,6 +1413,9 @@ impl Tab {
             swap.extend(r.iter().map(|i| (i.id, i.clone())));
             rows.push((r, base, lh, flat));
         }
+        if swap.is_empty() {
+            return None;
+        }
         let v: Vec<_> = self.nb.pages[page].items().iter().map(|i| swap.get(&i.id).unwrap_or(i).clone()).collect();
         self.put(page, v);
         // Keep the ink on screen while its tiles are drawn anew.
@@ -1424,7 +1430,7 @@ impl Tab {
     /// If this ink continues a word or formula that was already made neat, read both together.
     fn join_row(&self, page: usize, ink: Vec<Arc<Item>>, base: f32, letter: f32, stacked: bool) -> Row {
         let b = assist::path_bounds(&ink);
-        let mut row = Row { ids: ink.iter().map(|i| i.id).collect(), ink, base, letter, stacked, at: None, before: None };
+        let mut row = Row { src: ink.clone(), ink, base, letter, stacked, at: None, before: None };
         let hit = self.nb.pages[page].items().iter().filter(|i| !i.ink.is_empty()).find_map(|i| {
             let (r, line, reach) = match &i.kind {
                 Kind::Text(t) => {
@@ -1452,7 +1458,7 @@ impl Tab {
             c.transform([0.0; 2], 1.0, 1.0, 0.0, [whole, dy]);
             Arc::new(c)
         }));
-        row.ids.push(i.id);
+        row.src.push(i.clone());
         row.letter = assist::letter(&all);
         row.stacked = assist::stacked(&all, row.letter);
         row.base = line.unwrap_or(base);
@@ -1466,9 +1472,8 @@ impl Tab {
     pub fn neat_done(&mut self, page: Id, lines: Vec<NeatLine>) {
         let Some(k) = self.nb.pages.iter().position(|p| p.id == page && p.items.is_some()) else { return };
         for l in lines {
-            let have: HashSet<Id> = self.nb.pages[k].items().iter().map(|i| i.id).collect();
-            if !l.ids.iter().all(|i| have.contains(i)) {
-                continue; // undone or erased meanwhile
+            if !l.src.iter().all(|o| self.nb.pages[k].items().iter().any(|i| Arc::ptr_eq(i, o))) {
+                continue; // undone, erased or changed meanwhile
             }
             let near = l.area.grow(l.area.h().min(40.0) * 0.5);
             let more = self.pending.iter().any(|p| p.0 == page && self.nb.pages[k].items().iter().any(|i| i.id == p.1 && assist::path_box(i).hits(&near)));
@@ -1479,16 +1484,14 @@ impl Tab {
             };
             if more || live || self.sel.is_some() {
                 // Read it again together with what is being added.
-                self.pending.extend(l.ids.iter().filter(|i| self.nb.pages[k].items().iter().any(|x| x.id == **i && matches!(x.kind, Kind::Stroke(_)))).map(|i| (page, *i)));
+                self.pending.extend(l.src.iter().filter(|i| matches!(i.kind, Kind::Stroke(_))).map(|i| (page, i.id)));
                 continue;
             }
             if let Kind::Text(t) = &l.new.kind {
                 self.last_size = Some((page, t.size));
             }
-            let mut v: Vec<_> = self.nb.pages[k].items().iter().filter(|i| !l.ids.contains(&i.id)).cloned().collect();
-            v.push(l.new);
             let (rev, before) = (self.nb.pages[k].rev, self.nb.pages[k].items.clone().unwrap_or_default());
-            self.hist.amend_items(&mut self.nb, k, v);
+            self.hist.replace(&mut self.nb, page, &l.src, &l.new);
             self.carry_items(k, rev, &before);
             self.to_index.insert(page);
             self.touch();

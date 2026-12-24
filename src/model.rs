@@ -515,20 +515,46 @@ impl History {
         self.push(Edit::Items { page: p.id, before, after });
     }
 
-    /// Like `set_items`, but one undo step together with the previous change, if nothing happened since.
-    pub fn amend_items(&mut self, nb: &mut Notebook, page: usize, items: Vec<Arc<Item>>) {
-        let Some(p) = nb.pages.get_mut(page) else { return };
-        let now = p.items.clone().unwrap_or_default();
-        if let Some(Edit::Items { page, after, .. }) = self.undo.last_mut()
-            && *page == p.id
-            && Arc::ptr_eq(after, &now)
-        {
-            *after = Arc::new(items);
-            p.set_items(after.clone());
-            self.redo.clear();
-        } else {
-            self.set_items(nb, page, items);
+    /// Put `new` in place of `old`, now and in every remembered state that holds exactly these
+    /// items, as if they had been that way from the start. Does nothing when the page has moved
+    /// on: the items were undone, erased or changed.
+    pub fn replace(&mut self, nb: &mut Notebook, page: Id, old: &[Arc<Item>], new: &Arc<Item>) -> bool {
+        type List = Arc<Vec<Arc<Item>>>;
+        let is_old = |i: &Arc<Item>| old.iter().any(|o| Arc::ptr_eq(i, o));
+        // Snapshots share lists; keep it so. The old list is held to keep its address taken.
+        let mut done: Vec<(List, List)> = vec![];
+        let mut swap = |v: &mut List| {
+            if let Some((_, n)) = done.iter().find(|d| Arc::ptr_eq(&d.0, v)) {
+                *v = n.clone();
+            } else if v.iter().filter(|i| is_old(i)).count() == old.len() {
+                let n = Arc::new(v.iter().filter(|i| !is_old(i)).chain([new]).cloned().collect::<Vec<_>>());
+                done.push((std::mem::replace(v, n.clone()), n));
+            } else {
+                return false;
+            }
+            true
+        };
+        let Some(p) = nb.pages.iter_mut().find(|p| p.id == page) else { return false };
+        let Some(mut now) = p.items.clone() else { return false };
+        if old.is_empty() || !swap(&mut now) {
+            return false;
         }
+        p.set_items(now);
+        for e in self.undo.iter_mut().chain(&mut self.redo) {
+            match e {
+                Edit::Items { page: id, before, after } if *id == page => {
+                    swap(before);
+                    swap(after);
+                }
+                Edit::Items { .. } => {}
+                Edit::Pages { before, after } => {
+                    for v in before.iter_mut().chain(after).filter(|p| p.id == page).filter_map(|p| p.items.as_mut()) {
+                        swap(v);
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Record a change made by `f` to the page list (add, delete, move, template...).
@@ -591,6 +617,26 @@ mod tests {
             pts: pts.iter().enumerate().map(|(i, p)| Pt { x: p.0, y: p.1, p: 0.5, t: i as u32 * 8 }).collect(),
             at: 5,
         }))
+    }
+
+    #[test]
+    fn late_readings_fit_into_history() {
+        let mut nb = Notebook::new([100.0, 100.0], Background::Paper { kind: Paper::Blank, color: [255; 4] }, 0);
+        let (mut h, id) = (History::default(), nb.pages[0].id);
+        let (raw, level, other, neat) = (stroke(&[(0.0, 0.0)]), stroke(&[(0.0, 1.0)]), stroke(&[(50.0, 0.0)]), stroke(&[(9.0, 9.0)]));
+        let has = |nb: &Notebook, v: &[&Arc<Item>]| nb.pages[0].items().len() == v.len() && v.iter().all(|x| nb.pages[0].items().iter().any(|i| Arc::ptr_eq(i, x)));
+        h.set_items(&mut nb, 0, vec![raw.clone()]);
+        h.set_items(&mut nb, 0, vec![level.clone()]);
+        h.set_items(&mut nb, 0, vec![level.clone(), other.clone()]);
+        assert!(h.replace(&mut nb, id, &[level.clone()], &neat));
+        assert!(has(&nb, &[&other, &neat]));
+        h.undo(&mut nb);
+        assert!(has(&nb, &[&neat]), "a later stroke is undone alone");
+        h.undo(&mut nb);
+        assert!(has(&nb, &[&raw]), "then the ink returns");
+        assert!(!h.replace(&mut nb, id, &[level], &neat) && has(&nb, &[&raw]), "undone ink is left alone");
+        h.redo(&mut nb);
+        assert!(has(&nb, &[&neat]));
     }
 
     #[test]

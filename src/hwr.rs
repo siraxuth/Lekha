@@ -152,6 +152,12 @@ pub enum Seen {
 const SURE_TEXT: f32 = 0.74;
 const SURE_MATH: f32 = 0.70;
 
+/// A formula misread as text may well hold a stray Thai letter.
+fn mostly_thai(s: &str) -> bool {
+    let (t, n) = s.chars().filter(|c| !c.is_whitespace()).fold((0, 0), |(t, n), c| (t + thai(c) as usize, n + 1));
+    2 * t > n
+}
+
 fn thai(c: char) -> bool {
     ('\u{0E01}'..='\u{0E5B}').contains(&c)
 }
@@ -176,14 +182,18 @@ impl Recognizer {
                 Some((s, p)) if *p >= SURE_TEXT && !s.is_empty() => Seen::Text(s.clone()),
                 _ => Seen::Unsure,
             };
-            // Words, or anything Thai, need no second opinion; a doubtful reading may still be a formula.
-            if !have[1] || text.as_ref().is_some_and(|t| t.0.contains(thai) || (t.1 >= SURE_TEXT && !mathy(&t.0))) {
+            // Clear words, or Thai, need no second opinion; a doubtful reading may still be a formula.
+            if !have[1] || text.as_ref().is_some_and(|t| mostly_thai(&t.0) || (t.1 >= SURE_TEXT && !mathy(&t.0))) {
                 return Ok(plain(&text));
             }
             let (m, p) = read_math(&*self.net(What::Math)?, ink)?;
             let m = m.replace("\\limits", "");
             log::debug!("math {m} {p}");
             // A formula that is only words means the reader lost its way.
+            // A dot or a small ring by itself is a bullet or a point in a drawing.
+            if ["^\\circ", "\\circ", "\\bullet", "\\cdot", "."].contains(&m.trim()) {
+                return Ok(Seen::Unsure);
+            }
             let odd = ["\\text", "\\mathrm", "\\begin", "\\operatorname", "\\mathbb", "\\mathcal"].iter().any(|x| m.contains(x));
             if p >= SURE_MATH && !m.is_empty() && !odd && text::formula(&m).is_ok() {
                 // Lone digits look better in the handwriting font.
@@ -634,7 +644,7 @@ pub mod tests {
             let v = shaky(s, "Mali", amount);
             println!("{s} ±{amount} -> {:?} {:?} in {:?}", read_line(&r.net(What::Text).unwrap(), &v).unwrap(), r.guess(&v, false, [true; 2]).unwrap(), t.elapsed());
         }
-        for want in ["\\frac{a}{b}", "x^{2}+y^{2}=z^{2}", "\\sqrt{x+1}", "\\int_{0}^{1}x^{2}dx"] {
+        for want in ["\\frac{a}{b}", "x^{2}+y^{2}=z^{2}", "\\sqrt{x+1}", "\\int_{0}^{1}x^{2}dx", "F=ma", "v^{2}=u^{2}+2as"] {
             let f = text::formula(want).unwrap();
             let ink = trace(&(vello_cpu::kurbo::Affine::scale(40.0) * &f.path), 1.0);
             let h = crate::assist::letter(&ink);
@@ -644,6 +654,12 @@ pub mod tests {
         let f = text::formula("x^{2}+y^{2}=z^{2}").unwrap();
         let ink = trace(&(vello_cpu::kurbo::Affine::scale(40.0) * &f.path), 1.0);
         assert_eq!(r.guess(&ink, false, [true; 2]).unwrap(), Seen::Math("x^{2}+y^{2}=z^{2}".into()));
+    }
+
+    #[test]
+    fn stray_thai_does_not_hide_a_formula() {
+        assert!(!mostly_thai("ช/ =   - 2/s") && !mostly_thai("J^ == ชnQ") && !mostly_thai(""));
+        assert!(mostly_thai("แรงลัพธ์ F") && mostly_thai("ก"));
     }
 
     /// Prints how sure the reader is of right and wrong readings; for choosing `SURE_TEXT`.

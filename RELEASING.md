@@ -9,3 +9,6 @@
    The workflow builds, tests, signs `SHA256SUMS` and publishes.
 
 The updater accepts a release only if the signature is valid, the signed version matches the tag, and it is newer.
+
+`install.sh` and `install.ps1` take the newest release, so keep the file names in the workflow as they are. Every
+build installs and removes its own result with them before it is kept.
