@@ -181,6 +181,8 @@ pub struct Tab {
     /// Size of the neat text placed last on this page.
     last_size: Option<(Id, f32)>,
     night: bool,
+    /// The page others see, and the current page when it was chosen.
+    shared: (usize, usize),
 }
 
 /// Level of the line of writing in progress.
@@ -288,6 +290,7 @@ impl Tab {
             act: Act::None,
             laser: vec![],
             laser_up: Instant::now(),
+            shared: (usize::MAX, 0),
             ruler: None,
             shown: vec![],
             inset: [0.0; 4],
@@ -773,6 +776,9 @@ impl Tab {
         self.draw_pages(&ctx, &painter, &lay, &visible, s, ppp, &t);
         self.draw_guide(&painter, &lay, s, &t);
         self.draw_live(&painter, &lay, s);
+        if crate::share::on() && crate::share::viewers() > 0 {
+            self.share(&lay, s);
+        }
         self.draw_overscroll(&painter, s, &t);
         self.selection_ui(ui, &painter, &lay, s, &t);
         self.editor_ui(ui, &lay);
@@ -2081,6 +2087,59 @@ impl Tab {
         if self.tiles.map.len() > 48 {
             self.tiles.map.retain(|_, t| t.used >= old);
         }
+    }
+
+    /// Hand the page being worked on to whoever shows it.
+    fn share(&mut self, lay: &[Pos2], s: &Shared) {
+        let busy = match &self.act {
+            Act::Draw { page, .. } | Act::Edge { page, .. } | Act::Erase { page, .. } => Some(*page),
+            _ => None,
+        };
+        if let Some(p) = busy {
+            self.shared = (self.cur, p);
+        } else if self.shared.0 != self.cur || self.shared.1 >= self.nb.pages.len() {
+            self.shared = (self.cur, self.cur);
+        }
+        let i = self.shared.1;
+        let (Some(p), Some(o)) = (self.nb.pages.get(i), lay.get(i)) else { return };
+        if p.items.is_none() {
+            return;
+        }
+        let mut scene = Scene::of(p, &self.assets);
+        scene.night = s.night;
+        scene.hide = self.replay_hide.clone();
+        if p.endless {
+            scene.size = [1e6, 1e6];
+            if let Some(Background::Paper { kind, .. }) = &mut scene.bg
+                && !kind.endless()
+            {
+                *kind = model::Paper::Ruled;
+            }
+        }
+        let free = self.free();
+        let c = self.to_doc(free.center()) - o.to_vec2();
+        let size = [(free.width() / self.zoom).min(scene.size[0]), (free.height() / self.zoom).min(scene.size[1])];
+        let at = |v: f32, k: usize| (v - size[k] / 2.0).clamp(0.0, scene.size[k] - size[k]);
+        let paper = match &p.bg {
+            Background::Paper { color, .. } if s.night => crate::render::night_paper(*color),
+            Background::Paper { color, .. } => *color,
+            _ => [255; 4],
+        };
+        let live = match &self.act {
+            Act::Draw { page, stroke, .. } | Act::Edge { page, stroke, .. } if *page == i => Some(Item::new(Kind::Stroke(stroke.clone()))),
+            _ => None,
+        };
+        let over = if matches!(self.act, Act::Laser) { 0.0 } else { self.laser_up.elapsed().as_secs_f32() - s.cfg.laser_hold.clamp(0.3, 20.0) };
+        crate::share::publish(crate::share::Snap {
+            page: p.id,
+            number: i + 1,
+            live,
+            paper,
+            view: [at(c.x, 0), at(c.y, 1), size[0], size[1]],
+            laser: self.laser.iter().map(|l| l.iter().map(|q| [q.x - o.x, q.y - o.y]).collect()).collect(),
+            fade: 1.0 - (over / 0.6).clamp(0.0, 1.0),
+            scene,
+        });
     }
 
     fn draw_live(&mut self, painter: &Painter, lay: &[Pos2], s: &Shared) {

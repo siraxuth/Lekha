@@ -100,6 +100,8 @@ pub struct Config {
     /// Seconds without the pen after which everything drawn with the laser goes away.
     #[serde(alias = "laser_fade")]
     pub laser_hold: f32,
+    /// STUDIO may show the open page.
+    pub share: bool,
     pub grid_view: bool,
     pub sort: u8,
     pub ui_scale: f32,
@@ -154,6 +156,7 @@ impl Default for Config {
             dock_hide: vec![],
             dock_options: true,
             laser_hold: 2.0,
+            share: false,
             grid_view: true,
             sort: 0,
             ui_scale: 1.0,

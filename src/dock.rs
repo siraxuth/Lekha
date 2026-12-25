@@ -37,7 +37,7 @@ const SHELF: [(&str, &str, &[&str]); 5] = [
     ("แปลงลายมือ", "Handwriting", &["wand", "neat", "convert", "math", "tune"]),
     ("แก้ไข", "Edit", &["undo", "redo", "select-all", "duplicate", "delete", "thinner", "thicker"]),
     ("หน้า", "Pages", &["add-page", "prev-page", "next-page", "sidebar", "bookmark", "find", "paper", "zoom-out", "zoom-in", "zoom-fit"]),
-    ("ไฟล์และหน้าจอ", "Files and screen", &["new", "library", "import", "export", "print", "save", "rename", "record", "present", "fullscreen", "dark", "prev-tab", "next-tab", "close-tab", "settings", "tools", "more"]),
+    ("ไฟล์และหน้าจอ", "Files and screen", &["new", "library", "import", "export", "print", "save", "rename", "record", "present", "share", "fullscreen", "dark", "prev-tab", "next-tab", "close-tab", "settings", "tools", "more"]),
 ];
 
 /// A command by the name it has in the settings.
@@ -99,6 +99,7 @@ fn picture(id: &str) -> Option<&'static str> {
         "thicker" => ic::PLUS,
         "record" => ic::MICROPHONE,
         "present" => ic::PRESENTATION,
+        "share" => ic::EYE,
         "fullscreen" => ic::ARROWS_OUT,
         "paper" => ic::FILE,
         "print" => ic::PRINTER,
@@ -325,6 +326,7 @@ impl App {
                         "sidebar" => self.panel.is_some(),
             "record" => self.recorder.is_some(),
             "tools" => self.dock.edit,
+            "share" => crate::share::on(),
             _ => tool_of(id) == Some(self.s.tool),
         }
     }
@@ -533,7 +535,7 @@ impl App {
         let rec = self.recorder.is_some();
         let v: [&[(Cmd, &str, bool)]; 2] = [
             &[(Cmd::Find, ic::MAGNIFYING_GLASS, false), (Cmd::Bookmark, ic::BOOKMARK_SIMPLE, marked), (Cmd::Record, if rec { ic::STOP } else { ic::MICROPHONE }, rec), (Cmd::Import, ic::DOWNLOAD_SIMPLE, false), (Cmd::Export, ic::EXPORT, false)],
-            &[(Cmd::Present, ic::PRESENTATION, false), (Cmd::Fullscreen, ic::ARROWS_OUT, false)],
+            &[(Cmd::Present, ic::PRESENTATION, false), (Cmd::Fullscreen, ic::ARROWS_OUT, false), (Cmd::Share, ic::EYE, crate::share::on())],
         ];
         for (n, row) in v.into_iter().enumerate() {
             ui.horizontal(|ui| {

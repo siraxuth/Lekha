@@ -221,6 +221,7 @@ commands! {
     Thicker "thicker" "เส้นหนาขึ้น" "Thicker" "CloseBracket",
     Record "record" "อัดเสียง" "Record audio" "Ctrl+R",
     Present "present" "โหมดนำเสนอ" "Presentation mode" "F5",
+    Share "share" "ส่งหน้ากระดาษให้ STUDIO เปิด/ปิด" "Send the paper to STUDIO on/off" "",
     Fullscreen "fullscreen" "เต็มจอ" "Full screen" "F11",
     Paper "paper" "เปลี่ยนกระดาษ" "Change paper" "",
     Print "print" "พิมพ์" "Print" "Ctrl+P",
@@ -608,10 +609,31 @@ impl App {
                 a.check_updates(&ctx, false);
             }
         }
+        if a.s.cfg.share {
+            a.share(&ctx, true, false);
+        }
         for arg in args {
             a.command_line(&ctx, &arg);
         }
         a
+    }
+
+    /// Let STUDIO show the open page: only the paper and its ink.
+    fn share(&mut self, ctx: &Context, on: bool, say: bool) {
+        let c = ctx.clone();
+        let done = crate::share::set(on, move || c.request_repaint());
+        if done.is_ok() {
+            self.s.cfg.share = on;
+            self.s.cfg_dirty = true;
+        }
+        if say {
+            self.s.toast(match done {
+                Err(e) => format!("{}: {e}", self.s.t("ส่งหน้ากระดาษไม่ได้", "Can't send the paper")),
+                Ok(()) if on => self.s.t("ส่งหน้ากระดาษให้ STUDIO แล้ว เห็นแค่กระดาษกับลายมือ", "STUDIO can show this paper: only the page and its ink").into(),
+                Ok(()) => self.s.t("หยุดส่งหน้ากระดาษแล้ว", "Stopped sending the paper").into(),
+            });
+        }
+        ctx.request_repaint();
     }
 
     fn command_line(&mut self, ctx: &Context, arg: &str) {
@@ -1265,6 +1287,7 @@ impl App {
                 self.s.cfg_dirty = true;
                 self.s.toast(if self.s.cfg.neat { self.s.t("เปิดสวยอัตโนมัติ — หยุดเขียนครู่หนึ่งแล้วจะจัดให้", "Neat writing on — pause for a moment and it tidies up") } else { self.s.t("ปิดสวยอัตโนมัติ — เก็บลายมือตามที่เขียน", "Neat writing off — ink stays as you wrote it") });
             }
+            Cmd::Share => self.share(ctx, !crate::share::on(), true),
             Cmd::Geometry => {
                 let on = self.s.cfg.help() == sys::Help::Figures;
                 self.s.cfg.set_help(if on { sys::Help::Nothing } else { sys::Help::Figures });

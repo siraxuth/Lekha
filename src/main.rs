@@ -21,6 +21,7 @@ mod plot;
 mod render;
 mod ruler;
 mod script;
+mod share;
 mod store;
 mod sys;
 mod text;
