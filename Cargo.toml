@@ -1,6 +1,6 @@
 [package]
 name = "lekha"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 description = "Lightweight handwriting notebook with pen pressure, PDF annotation and handwriting conversion"
 license = "MIT OR Apache-2.0"
