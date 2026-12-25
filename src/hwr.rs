@@ -512,10 +512,16 @@ fn picture(ink: &[Arc<Item>], side: usize, pad: f32, fit: bool, outside: f32) ->
     out
 }
 
+/// While another program shows the page, reading keeps to two cores so the picture stays smooth.
+fn gentle() -> Option<rten::RunOptions> {
+    static FEW: std::sync::LazyLock<Arc<rten::ThreadPool>> = std::sync::LazyLock::new(|| Arc::new(rten::ThreadPool::with_num_threads(2)));
+    (crate::share::viewers() > 0).then(|| rten::RunOptions::default().with_thread_pool(Some(FEW.clone())))
+}
+
 fn run(m: &Model, inputs: Vec<(&str, ValueOrView)>, outputs: &[&str]) -> Res<Vec<Value>> {
     let ins: Vec<(NodeId, ValueOrView)> = inputs.into_iter().map(|(n, v)| Ok((m.node_id(n)?, v))).collect::<Res<_>>()?;
     let outs: Vec<NodeId> = outputs.iter().map(|n| Ok(m.node_id(n)?)).collect::<Res<_>>()?;
-    Ok(m.run(ins, &outs, None)?)
+    Ok(m.run(ins, &outs, gentle())?)
 }
 
 /// Best token and how sure the model is of it, 0..=1.
