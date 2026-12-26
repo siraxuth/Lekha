@@ -1,6 +1,6 @@
 # Run `makepkg -si` in this folder of a source checkout.
 pkgname=lekha
-pkgver=0.4.2
+pkgver=0.4.3
 pkgrel=1
 pkgdesc="Handwriting notebook with pen pressure, PDF annotation and handwriting conversion"
 arch=(x86_64 aarch64)
